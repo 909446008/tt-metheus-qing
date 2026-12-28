@@ -840,6 +840,7 @@ function rgbBase64ToPngBase64(base64: string, width: number, height: number, lab
 interface MetheusComplete {
   image?: unknown;
   format?: unknown;
+  img?: unknown;
   width?: unknown;
   height?: unknown;
   seed?: unknown;
@@ -1070,10 +1071,13 @@ async function sendA1111Once(
     if (typeof event.image !== 'string') throw new Error('Metheus 出图:complete 事件缺少图片数据');
     const width = typeof event.width === 'number' ? Math.trunc(event.width) : 0;
     const height = typeof event.height === 'number' ? Math.trunc(event.height) : 0;
-    if (event.format === 'rgb' || event.format === 'raw') {
-      base64 = rgbBase64ToPngBase64(event.image, width, height, 'Metheus 出图');
+    const rawImage = event.image.replace(/^data:image\/[a-z+.-]+;base64,/i, '');
+    const isExplicitRgb = event.format === 'rgb' || event.format === 'raw';
+    const isImplicitRgb = !event.format && !event.img && !rawImage.startsWith('iVBORw0KGgo') && width > 0 && height > 0;
+    if (isExplicitRgb || isImplicitRgb) {
+      base64 = rgbBase64ToPngBase64(rawImage, width, height, 'Metheus 出图');
     } else {
-      base64 = event.image.replace(/^data:image\/[a-z+.-]+;base64,/i, '');
+      base64 = rawImage;
     }
     actualSeed = typeof event.seed === 'number' && Number.isFinite(event.seed) ? event.seed : null;
     imageDimensions = assertPngBase64(base64, 'Metheus 出图');

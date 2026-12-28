@@ -81,7 +81,15 @@ const server = createServer((req, res) => {
           res.end(`data: ${JSON.stringify({ type: 'error', message: nativeError })}\n\n`);
           return;
         }
-        res.end(`data: ${JSON.stringify({ type: 'progress', step: 1, total_steps: 1, percent: 100 })}\n\ndata: ${JSON.stringify({ type: 'complete', format: nativeFormat, width: 8, height: 8, image: rgb, seed: 24680 })}\n`);
+        const completeEvent = {
+          type: 'complete',
+          ...(nativeFormat !== undefined ? { format: nativeFormat } : {}),
+          width: 8,
+          height: 8,
+          image: rgb,
+          seed: 24680,
+        };
+        res.end(`data: ${JSON.stringify({ type: 'progress', step: 1, total_steps: 1, percent: 100 })}\n\ndata: ${JSON.stringify(completeEvent)}\n`);
         return;
       }
       return send(200, { images: [image], info: JSON.stringify({ seed: 24680 }) });
@@ -264,6 +272,22 @@ test('Metheus native raw RGB events are converted to valid PNG data URLs', async
   assert.match(output.result.url, /^data:image\/png;base64,/);
   assert.deepEqual([output.meta.width, output.meta.height], [8, 8]);
   assertRgbPixels(output.result.url);
+});
+
+test('Metheus-Qing native raw RGB events without format field are converted to valid PNG data URLs', async () => {
+  requests.length = 0;
+  nativeFormat = undefined;
+  configureMetheus({ mode: 'direct', qualityTags: '', negativePrompt: '', metheusLoraSpec: '', steps: 1 });
+  const snapshot = generation.captureGenerationSnapshot();
+  try {
+    const output = await generation.generateImage({ prompt: 'a red bicycle', seed: 8, size: 'portrait' }, undefined, {}, snapshot);
+    assert.equal(requests[0].route, '/generate');
+    assert.match(output.result.url, /^data:image\/png;base64,/);
+    assert.deepEqual([output.meta.width, output.meta.height], [8, 8]);
+    assertRgbPixels(output.result.url);
+  } finally {
+    nativeFormat = 'rgb';
+  }
 });
 
 test('Metheus preflight failure does not switch transport', async () => {
