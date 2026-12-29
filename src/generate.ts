@@ -1,3 +1,5 @@
+import { startTrace } from '@/autoTag/trace';
+import { withWork } from '@/state/workControl';
 import { applyRenderProfile, type RenderProfile } from '@/autoTag/renderProfile';
 /**
  * 「一次出图」的共用中段 —— 楼层卡片与公开接口的唯一生成入口。
@@ -37,7 +39,8 @@ import {
 } from '@/backends/a1111';
 import { generateNaiImage, naiRandomSeed, naiSupportsCharacterPrompts } from '@/backends/nai';
 import { effectiveOrientation, parseSize, pickSize, type Orientation } from '@/backends/size';
-import { acquireNaiSlot } from '@/floor/genQueue';
+import { acquireNaiSlot, setNaiConcurrency } from '@/floor/genQueue';
+import { naiServiceGate } from '@/backends/naiRateLimit';
 import type { GenerationMeta } from '@/generationMeta';
 import { activeComfyPreset, activeNaiEndpoint, activeOrientationLock, effectiveComfyConn, effectiveNai, settings, type BackendId } from '@/state/settings';
 
@@ -63,6 +66,7 @@ export interface GenerateInput {
 
 /** 生成过程中的进度上报(卡片用它显示排队位置与退避进度)。 */
 export interface GenerateProgress {
+  trace?: [string,string,number];
   /** 已取得闸门槽位、请求即将发出(NAI 从「排队中」进入「生成中」的时机)。 */
   onStart?: () => void;
   /** ComfyUI 服务端队列里前面还有几个;null = 未知。 */
@@ -205,6 +209,23 @@ export async function generateImage(
   progress: GenerateProgress = {},
   snapshot: GenerationSnapshot = captureGenerationSnapshot(),
 ): Promise<GenerateOutput> {
+  const finish=progress.trace&&startTrace(...progress.trace,'生图 · '+snapshot.backend);
+  try {
+    const result=await withWork(signal,active=>runImage(input,active,progress,snapshot));
+    finish?.('成功');
+    return result;
+  } catch (error) {
+    const code=String(error).match(/\b[45]\d{2}\b/)?.[0];
+    finish?.(signal?.aborted || (error as Error)?.name==='AbortError'?'已停止':code?'失败 '+code:'失败');
+    throw error;
+  }
+}
+async function runImage(
+  input: GenerateInput,
+  signal?: AbortSignal,
+  progress: GenerateProgress = {},
+  snapshot: GenerationSnapshot = captureGenerationSnapshot(),
+): Promise<GenerateOutput> {
   const status = snapshot.status;
   // 兜底:卡片侧已用 configured 拦在按钮上,公开接口侧也会先报 not_configured。
   // 真漏到这里说明上游判据漂了,宁可明说也别发一个注定 401/404 的请求。
@@ -220,7 +241,11 @@ export async function generateImage(
   let seedUsed = input.seed;
   try {
     // 持槽:取到槽位后本函数内一直持有,直到 finally 释放
-    if (isNai) release = await acquireNaiSlot(signal);
+    if (isNai) {
+      const gate = naiServiceGate(snapshot.nai.url);
+      setNaiConcurrency(snapshot.nai.concurrency,gate);
+      release = await acquireNaiSlot(signal,gate);
+    }
     progress.onStart?.();
 
     // 画幅锁在这里统一生效(卡片与公开接口同走本函数):只决定这一次用哪格尺寸,

@@ -1,6 +1,6 @@
 import { getContext, type STEventSource } from '@/st/context';
 import { settings, isCurrentChatExcluded } from '@/state/settings';
-import { STREAM_SCENE_SUBJECT_RULE } from './sceneRules';
+import { STREAM_SCENE_SUBJECT_RULE, SCENE_PRIORITY, selectionNote } from './sceneRules';
 
 const KEY = 'bbi_stream_marker_rule';
 let warned = false;
@@ -8,21 +8,28 @@ let eligibleGeneration = false;
 let generationRule = '';
 let generationCountRule = '';
 let messageGenerationRule = '';
+let generationReminder = '';
+const REMINDER = '【柏宝绘·正文提醒】';
+const COUNT_HEADER = '【本次配图数量约束（柏宝绘）】';
 const bound = new WeakSet<STEventSource>();
 const enabled = () => Boolean(settings.enabled && settings.autoTag.enabled && !isCurrentChatExcluded());
 const active = () => enabled() && (settings.autoTag.promptSource === 'message' || settings.autoTag.streamGen);
 export function markerCountRuleText(min: number, max: number): string {
-  return `【本次配图数量约束（柏宝绘）】
-本楼配图数量控制在 ${min}~${max} 张之间，统计整条正文的 [img: 中文画面意图] 标记数，不是漫画页内的画格数。${min === max ? `本次必须恰好 ${max} 个标记。` : `在此范围内按真实视觉事件选择数量，不要求接近上限 ${max}。`}
-只在正式剧情正文中放标记；字数统计、信息小结、状态栏、选项和规则示例中不放配图标记，也不复述标记格式。
-${STREAM_SCENE_SUBJECT_RULE}
-本次插件数量范围与选图条件优先；已有提示中的不同数量或按字数均匀插图要求以本条为准。按真实视觉事件和剧情节奏选择位置，自然分散放置，不集中在开头或结尾。${min === 0 ? '没有值得绘制的事件可以不放标记。' : `从符合人物在场条件、且有事实依据的候选中满足至少 ${min} 个标记。`}不得为了凑数编造人物、动作或剧情；结束前核对数量和分布。`;
+  const count = min === max ? '必须恰好 ' + max + ' 个标记' : min === 0
+    ? '最多 ' + max + ' 个标记，没有值得绘制的事件可以不放标记'
+    : '共 ' + min + '~' + max + ' 个标记，至少 ' + min + ' 个，最多 ' + max + ' 个';
+  return [COUNT_HEADER,
+    '本楼' + count + '，按漫画页计，不按画格计。数量和选图以本规则为准。',
+    '规划剧情时按各段重要性分配张数，给后续重点留足名额，不输出计划。全楼从01连续编号，随剧情调整，收尾前核对，禁止末尾堆图。',
+    '角色首次亮相或换装若有衣着描写，先写清穿搭再放对应标记。',
+    SCENE_PRIORITY, STREAM_SCENE_SUBJECT_RULE, selectionNote(settings.autoTag.sceneSelectionRules),
+  ].filter(Boolean).join('\n');
 }
 export function markerRuleText(min: number, max: number): string {
-  return `【正文配图标记规则】
-写剧情时，在值得配图的段落之后放单独一行 [img: 一句中文画面意图]。每条意图不超过30字，不写英文tag。
-标记对应一个有视觉价值的事件，意图中点明主要女性角色及其动作、互动或状态；位置服从事件发展和自然阅读节奏。
-${markerCountRuleText(min, max)}`;
+  return ['【正文配图标记规则】',
+    '只在正式正文对应段落后单独一行写 [img: 01 中文画面意图]，30字内写清主体及可见动作或状态，不写英文tag。',
+    markerCountRuleText(min, max),
+  ].join('\n');
 }
 export function messagePromptRuleText(min: number, max: number): string {
   return `【正文生图标签规则｜柏宝绘】
@@ -39,7 +46,7 @@ export function syncMarkerInjection(): void {
       ctx.setExtensionPrompt(KEY, content, 1, 1, false, 0, () => eligibleGeneration && active());
     } catch (error) { console.warn('[BBI][AutoTagDebug] marker-inject:register-failed', String(error)); }
   } else if (active() && !ctx?.eventTypes.GENERATE_AFTER_DATA && !warned) {
-    warned = true; toastr.info('当前客户端未提供标记注入接口；无标记时使用整楼分析，请更新客户端以使用自动注入', '柏宝绘');
+    warned = true; toastr.info('当前客户端未提供标记注入接口，请更新客户端以使用自动注入', '柏宝绘');
   }
 }
 
@@ -49,7 +56,26 @@ function messageText(message: Record<string, unknown>): string {
   return message.content.map(part => part && typeof part === 'object' && typeof part.text === 'string' ? part.text : '').join('\n');
 }
 
-/** Final request guard: Generate emits this after assembly; generateRaw tag requests do not. */
+// Presets may move the entire system prompt into tool descriptions after assembly.
+// Only touch the transport's parsed copy, never the chat or the preset's message array.
+export function remindStoryRequest(body: { messages?: unknown }, raw: string): boolean {
+  if (!generationReminder || !eligibleGeneration || !active() || !raw.includes(COUNT_HEADER) || !Array.isArray(body.messages)) return false;
+  for (let i = body.messages.length - 1; i >= 0; i--) {
+    const message = body.messages[i];
+    if (message?.role === 'tool' || message?.tool_calls?.length) return false;
+    if (message?.role !== 'user') continue;
+    if (messageText(message).includes(REMINDER)) return false;
+    const suffix = '\n\n' + generationReminder;
+    if (typeof message.content === 'string') message.content += suffix;
+    else if (Array.isArray(message.content) && message.content.some((part: { type?: string }) => part?.type === 'text')) {
+      message.content.push({ type: 'text', text: generationReminder });
+    } else return false;
+    return true;
+  }
+  return false;
+}
+
+/** Generate emits this after assembly; generateRaw tag requests do not. */
 export function ensureMarkerInRequest(data: unknown, dryRun: unknown): boolean {
   if (!eligibleGeneration || dryRun || !active() || !data || typeof data !== 'object') return false;
   const request = data as { prompt?: unknown; messages?: unknown };
@@ -93,18 +119,23 @@ export function bindMarkerInjection(): void {
   bound.add(ctx.eventSource);
   ctx.eventSource.on(ctx.eventTypes.GENERATION_STARTED, (type: unknown, _options: unknown, dryRun: unknown) => {
     eligibleGeneration = !dryRun && typeof type === 'string' && type !== 'quiet' && type !== 'impersonate';
-    generationRule = eligibleGeneration && settings.autoTag.promptSource !== 'message' && settings.autoTag.streamGen
-      ? markerRuleText(settings.autoTag.minImages, settings.autoTag.maxImages) : '';
-    generationCountRule = eligibleGeneration && settings.autoTag.promptSource !== 'message' && settings.autoTag.streamGen
-      ? markerCountRuleText(settings.autoTag.minImages, settings.autoTag.maxImages) : '';
-    messageGenerationRule = eligibleGeneration && settings.autoTag.promptSource === 'message'
-      ? messagePromptRuleText(settings.autoTag.minImages, settings.autoTag.maxImages) : '';
+    const { minImages: min, maxImages: max } = settings.autoTag;
+    const isMessageSource = settings.autoTag.promptSource === 'message';
+    generationReminder = eligibleGeneration && !isMessageSource && settings.autoTag.streamGen && max > 0
+      ? `${REMINDER}正式正文按剧情轻重配图，重点互动可连续多图。段后独立一行 [img: 01 中文画面意图]，连续编号，整楼合计${min === max ? '恰好' + max : min + '~' + max}个，含已写标记。保持原输出格式。`
+      : '';
+    generationRule = eligibleGeneration && !isMessageSource && settings.autoTag.streamGen
+      ? markerRuleText(min, max) : '';
+    generationCountRule = eligibleGeneration && !isMessageSource && settings.autoTag.streamGen
+      ? markerCountRuleText(min, max) : '';
+    messageGenerationRule = eligibleGeneration && isMessageSource
+      ? messagePromptRuleText(min, max) : '';
     syncMarkerInjection(); // Restore rules cleared by the host since plugin startup.
   });
   ctx.eventSource.on(ctx.eventTypes.GENERATE_AFTER_DATA || 'generate_after_data', ensureMarkerInRequest);
   for (const event of [ctx.eventTypes.GENERATION_ENDED, ctx.eventTypes.GENERATION_STOPPED, ctx.eventTypes.CHAT_CHANGED]) {
     if (event) ctx.eventSource.on(event, () => {
-      eligibleGeneration = false; generationRule = ''; generationCountRule = ''; messageGenerationRule = ''; syncMarkerInjection();
+      eligibleGeneration = false; generationRule = ''; generationCountRule = ''; messageGenerationRule = ''; generationReminder = ''; syncMarkerInjection();
     });
   }
 }

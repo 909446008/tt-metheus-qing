@@ -1,17 +1,18 @@
 import type { ImageCharacterPrompt } from '@/autoTag/protocol';
 import type { CharTagEntry, CharTagField } from '@/state/charTags';
 import { comicCosplayPrefix, comicCosplaySource, inheritComicCostume, inheritComicCosplay, withComicCostume, withComicCosplay, type ComicCostumes } from './costume';
-import type { OutfitLocks } from '@/autoTag/visualArchive';
+import type { OutfitLocks, TimedVisualChange } from '@/autoTag/visualArchive';
 import { conflictingAppearance, conflictingClothing, conflictsWithOwnClothing, isBareColor, standaloneGarment } from './clothingExclusions';
 import { applyComicCharacterExclusions, type ComicExclusionSubject } from './characterExclusions';
 import { comicPanelKey } from './sections';
-import { activeWardrobeWear, matchWardrobeWear, mergeWardrobeWear, NORMAL_WEAR, patchWardrobe, renderWardrobeWear, selectWardrobe, withoutWearRemovals, type ComicOutfits, type ComicWear, type WardrobeWear } from './wardrobe';
+import { activeWardrobeWear, garmentRecords, isInnerwear, matchWardrobeWear, mergeWardrobeWear, NORMAL_WEAR, patchWardrobe, renderWardrobeWear, selectWardrobe, wardrobeDescription, wardrobeParts, withoutWearRemovals, type ComicOutfits, type ComicWear, type GarmentCategory, type WardrobeWear } from './wardrobe';
+import { applyVisualTranslations } from '@/state/tagVocabulary';
 
-const apparel = /\b(?:coat|jacket|blazer|cardigan|hoodie|sweater|shirt|blouse|vest|uniform|dress|skirt|pants|trousers|jeans|shorts|robe|kimono|yukata|suit|apron|scarf|gloves|hat|cap|boots|shoes|socks|stockings|tights|leggings|swimsuit|leotard|bodysuit|armor|armour|cape|costume|clothes|clothing|outfit)\b/i;
+const apparel = /\b(?:coat|jacket|blazer|cardigan|hoodie|sweater|shirt|blouse|vest|uniform|dress|skirt|pants|trousers|jeans|shorts|robe|kimono|yukata|suit|apron|scarf|gloves|hat|cap|boots|shoes|socks|stockings|tights|leggings|swimsuit|leotard|bodysuit|armor|armour|cape|costume|clothes|clothing|outfit|bra|bralette|brassiere|panties|underpants|underwear|briefs|boxers)\b/i;
 const cosplay = /\b(?:cosplay(?:ing)?|dressed as)\b/i;
 const parts=(value:string)=>value.split(/[,;\n]/).map(v=>v.trim()).filter(Boolean);
 const key=(value:string)=>value.toLowerCase().replace(/\s+/g,' ').trim();
-const garmentKey=(value:string)=>key(value).replace(/^(?:wearing|dressed in|clad in)\s+(?:(?:a|an|the)\s+)?/,'');
+const garmentKey=(value:string)=>key(wardrobeDescription(value)).replace(/^(?:wearing|dressed in|clad in)\s+(?:(?:a|an|the)\s+)?/,'');
 const head=(tag:string)=>tag.split(/\nText:/i)[0];
 function withoutTemplateIdentity(tag:string):string {
   const at=tag.search(/\nText:/i),body=at<0?tag:tag.slice(0,at),tail=at<0?'':tag.slice(at);
@@ -94,6 +95,67 @@ export interface ComicCharacterContext {
   automaticV2Exclusions?: boolean;
   wear?: ComicWear;
   wearUpdates?: ComicWear;
+  repairWardrobeView?: boolean;
+  fastLook?: boolean;
+  retiredWardrobes?: Record<string,string[]>;
+}
+
+type Exposure = 'upper' | 'torso' | 'full';
+function panelExposure(tag: string): Exposure | undefined {
+  const tags = new Set(parts(head(tag)).map(key));
+  if (tags.has('completely nude')) return 'full';
+  if (tags.has('nude')) return 'torso';
+  if (['topless', 'topless female', 'topless male', 'topless other'].some(tag => tags.has(tag))) return 'upper';
+}
+
+function fitsExposure(category: GarmentCategory, exposure?: Exposure, selected = false): boolean {
+  if (!exposure) return true;
+  if (exposure === 'full' || ['上装', '外搭', '上身内衣'].includes(category)) return false;
+  // A selected one-piece can still cover the lower body after its bodice is lowered.
+  if (category === '连身') return exposure === 'upper' && selected;
+  return exposure !== 'torso' || !['下装', '下身内裤'].includes(category);
+}
+
+function panelWardrobe(outfit: string, explicit: string | undefined, camera: string, wear?: WardrobeWear, exposure?: Exposure): string {
+  const selected = new Set(wardrobeParts(explicit ?? '').map(key));
+  const records = garmentRecords(outfit).filter(item => fitsExposure(item.category, exposure, selected.has(key(item.phrase))));
+  const live = records.filter(item => !wear?.[key(item.phrase)]?.off);
+  const outer = live.filter(item => !isInnerwear(item.category));
+  const upper = /\b(?:upper body|bust shot|waist[- ]up|torso view|medium shot|medium close[- ]?up)\b/i.test(camera) &&
+    !/\b(?:full body|wide shot|cowboy shot|lower body)\b/i.test(camera);
+  const lower = /\blower body\b/i.test(camera);
+  const upperClothes = outer.filter(item => ['上装','外搭','连身'].includes(item.category));
+  const lowerClothes = outer.filter(item => ['下装','连身'].includes(item.category));
+  const nearWaist = /\b(?:waist|hips?|from above|looking down)\b/i.test(camera);
+  const defaultClothes = outer.filter(item => !upper || !['下装','袜品','鞋履'].includes(item.category) ||
+    nearWaist && item.category === '下装').filter(item => !lower || !['上装','头饰','颈饰'].includes(item.category));
+  const chosen = live.filter(item => selected.has(key(item.phrase)) && !/^no (?:bra|panties)$/i.test(item.phrase));
+  const main = upper ? upperClothes : lower ? lowerClothes : [];
+  if (!chosen.length) chosen.push(...defaultClothes);
+  else if (main.length && !chosen.some(item => main.includes(item) || isInnerwear(item.category) &&
+      (upper ? item.category === '上身内衣' : item.category === '下身内裤'))) chosen.push(...main);
+  // If nothing in the known active outfit covers this in-frame region, keep
+  // the previously recorded inner layer when the model left the view blank.
+  if (!chosen.length && (upper || lower)) {
+    const category = upper ? '上身内衣' : '下身内裤';
+    const priorOuter = upper ? ['上装','连身','外搭'] : ['下装','连身'];
+    if (records.some(item => priorOuter.includes(item.category) && wear?.[key(item.phrase)]?.off)) {
+      chosen.push(...live.filter(item => item.category === category && !/^no (?:bra|panties)$/i.test(item.phrase)));
+    }
+  }
+  // Explicit absence is scoped to its own part and is never inferred from a blank archive.
+  for (const [category, absence, inFrame] of [
+    ['上身内衣','no bra',!lower], ['下身内裤','no panties',!upper || nearWaist || chosen.some(item => item.category === '下装')],
+  ] as const) {
+    if (!inFrame) continue;
+    const inner = records.filter(item => item.category === category);
+    const hasWornItem = inner.some(item => key(item.phrase) !== absence && live.includes(item));
+    if (!hasWornItem && inner.length) {
+      const marker = inner.find(item => key(item.phrase) === absence);
+      if (marker && !chosen.includes(marker)) chosen.push(marker);
+    }
+  }
+  return records.filter(item => chosen.includes(item)).map(item => item.phrase).join(', ');
 }
 const frameOf=(character:ImageCharacterPrompt)=>character.framing?`${character.framing}, ${head(character.tag)}`:head(character.tag);
 const detailClothes=(character:ImageCharacterPrompt)=>/\b(?:close[- ]?up|headshot|portrait|(?:face|head|hands?|neck|chest|torso) (?:only|view))\b/i.test(character.framing??head(character.tag))||
@@ -163,14 +225,43 @@ export function finalizeComicCharacters(characters:readonly ImageCharacterPrompt
   Object.assign(outfits,timeline.updates);Object.assign(costumes,provenance.updates);
   const result=characters.map((character,index)=>{
     const entry=entries.get(character.name),old=timeline.snapshots[index][character.name],costume=provenance.values[index];
-    const {outfit,wardrobe,wardrobePatch,outfitView,wear:change,cosplay:_,panel,negative,clothingVisible,framing,...plain}=character;
-    const frame=frameOf(character);
-    const showClothes=clothingVisible!==false&&visibleClothing(frame);
-    let tag=withoutTemplateIdentity(character.tag);
+    const {outfit,wardrobe,wardrobePatch,outfitView,clothing:_,frameOutfit,wear:change,cosplay:_cosplay,panel,negative,clothingVisible:legacyVisible,clothingHidden,framing,visualTranslations,...plain}=character;
+    const translate = (value: string) => context.fastLook ? applyVisualTranslations(value,visualTranslations) : value;
+    const personView = head(character.tag);
+    const crop = /\b(?:headshot|(?:face|hands?|fingers?|feet|head|eyes?|mouth) (?:only|close[- ]?up)|(?:only |close[- ]?up (?:of|on) )(?:the |her |his |their |a )?(?:face|hands?|fingers?|feet|head|eyes?|mouth|slender fingers))\b/i;
+    const localCrop = context.repairWardrobeView && (crop.test(personView) || crop.test(framing ?? ''));
+    const camera = localCrop ? personView : framing ?? personView;
+    const frame = frameOf(character);
+    const bodyView = !!context.repairWardrobeView && (/\b(?:full body|wide shot|medium shot|medium close[- ]?up|upper body|bust shot|waist[- ]up|torso view)\b/i.test(camera) ||
+      context.fastLook && /\b(?:lower body|cowboy shot)\b/i.test(camera));
+    const upperCrop = bodyView && !/\b(?:full body|wide shot|lower body|cowboy shot)\b/i.test(camera);
+    const clothingVisible = clothingHidden === 'occluded' ? false : bodyView ? true : legacyVisible;
+    const showClothes=clothingVisible!==false&&!localCrop&&visibleClothing(frame);
+    const exposure = context.fastLook ? panelExposure(personView) : undefined;
+    const outfitForFrame = (value:string) => context.fastLook ? panelWardrobe(value,undefined,frame,undefined,exposure) : upperCrop ?
+      parts(visibleComicOutfit(value,'upper body')).filter(item => {
+        const main = item.split(/\s+(?:with|featuring)\s+/i,1)[0];
+        return !/\b(?:pants|trousers|leggings|jeans|shorts|skirt|tights|stockings|socks|boots|shoes|heels|flats)$/i.test(main);
+      }).join(', ') : visibleComicOutfit(value,frame);
+    let tag=without(withoutTemplateIdentity(character.tag),context.retiredWardrobes?.[character.name] ?? []);
+    const fixed = entry && comicFixedFields(entry);
+    if (context.fastLook && fixed?.eyeShape &&
+      (/\b(?:face|portrait|eyes?|gazing|looking|eye contact)\b/i.test(frame) ||
+       (/\b(?:full body|upper body|medium shot|cowboy shot)\b/i.test(frame) && !/\b(?:close[- ]?up|detail shot|only)\b/i.test(frame))) &&
+      !/\b(?:lower body|from behind|rear view|back view|head out of frame|face hidden|eyes closed|closed eyes|eyes shut|blindfolded|(?:hands?|fingers?|feet|mouth) (?:only|close[- ]?up)|close[- ]?up (?:of|on) (?:the |her |his |their )?(?:hands?|fingers?|feet|mouth))\b/i.test(frame)) {
+      const shape=translate(fixed.eyeShape);
+      const present=parts(head(tag)).map(t=>' '+key(t).replace(/-?[\d.]+::|::/g,'')+' ');
+      const missing=parts(shape).filter(t=>!present.some(v=>v.includes(' '+key(t)+' ')));
+      if(missing.length)tag=append(tag,missing.join(', '));
+    }
     const fallback=entry&&(!entry.fields.fandom||confirmedAppearanceField(entry,'outfit'))?entry.fields.outfit:undefined;
     const effective=timeline.effective[index]??old??fallback;
-    const detail=detailClothes(character);
-    const selected=outfitView!==undefined&&effective!==undefined?selectWardrobe(effective,outfitView,detail):undefined;
+    const detail=!!localCrop||detailClothes(character);
+    const picked=outfitView!==undefined&&effective!==undefined?selectWardrobe(effective,outfitView,detail):undefined;
+    const scoped = picked !== undefined && exposure
+      ? garmentRecords(picked).filter(item => fitsExposure(item.category, exposure, true)).map(item => item.phrase).join(', ')
+      : picked;
+    const selected=bodyView && scoped === '' ? undefined : scoped;
     const outfitLocked=Object.hasOwn(locks,character.name);
     let currentWear: WardrobeWear | undefined;
     if(context.wear && effective!==undefined){
@@ -187,33 +278,40 @@ export function finalizeComicCharacters(characters:readonly ImageCharacterPrompt
         updates[character.name]=mergeWardrobeWear(updates[character.name],delta);
       }
     }
-    const visible=selected??(showClothes&&!detail&&effective!==undefined?visibleComicOutfit(effective,frame):'');
+    const repaired = frameOutfit === undefined && context.fastLook && context.repairWardrobeView && effective !== undefined && showClothes && (!detail || bodyView)
+      ? panelWardrobe(effective, selected, frame, currentWear, exposure) : undefined;
+    const visible=clothingVisible===false?'':repaired??selected??(showClothes&&(!detail||bodyView)&&effective!==undefined?outfitForFrame(effective):'');
     const worn=currentWear&&effective!==undefined&&Object.keys(activeWardrobeWear(currentWear)).length
-      ?renderWardrobeWear(withComicCostume(effective,null),currentWear,withComicCostume(visible,null),!detail):undefined;
+      ?renderWardrobeWear(withComicCostume(effective,null),currentWear,withComicCostume(visible,null),!detail||bodyView):undefined;
     if(clothingVisible!==false&&(showClothes||selected)&&outfit!==''){
-      knownWardrobes[index]=worn??timeline.effective[index]??(protect||outfitLocked?old??undefined:undefined);
+      knownWardrobes[index]=worn??(bodyView?visible:timeline.effective[index]??(protect||outfitLocked?old??undefined:undefined));
     }
-    const reuse=worn!==undefined||outfitLocked||wardrobe!==undefined||outfitView!==undefined||!!wardrobePatch||
+    const reuse=repaired!==undefined||worn!==undefined||outfitLocked||wardrobe!==undefined||outfitView!==undefined||!!wardrobePatch||
       protect&&Object.hasOwn(timeline.snapshots[index],character.name);
-    if(reuse){
+    if(frameOutfit !== undefined) {
+      knownWardrobes[index]=frameOutfit||parts(head(tag)).filter(standaloneGarment).join(', ');
+      if (frameOutfit) tag=append(tag,frameOutfit);
+    }else if(reuse){
       tag=without(tag,[fallback??'',old??'',outfit??'',effective??'']);
       if(clothingVisible!==false&&outfit!==''&&effective!==undefined){
-        if(worn!==undefined)tag=append(tag,worn);
-        else if(selected!==undefined)tag=append(tag,selected);
-        else if(showClothes&&!detail)tag=append(tag,visibleComicOutfit(withComicCostume(effective,costume),frame));
+        if(worn!==undefined)tag=append(tag,wardrobeDescription(worn));
+        else if(repaired!==undefined)tag=append(tag,wardrobeDescription(repaired));
+        else if(selected!==undefined)tag=append(tag,wardrobeDescription(selected));
+        else if(showClothes&&(!detail||bodyView))tag=append(tag,wardrobeDescription(outfitForFrame(withComicCostume(effective,costume))));
       }
     }else if(outfit!==undefined){
       tag=without(tag,[entry?.fields.outfit??'',old??'',outfit]);
-      if(showClothes&&outfit)tag=append(tag,visibleComicOutfit(withComicCostume(outfit,costume),frame));
+      if(showClothes&&outfit)tag=append(tag,outfitForFrame(withComicCostume(outfit,costume)));
     }else if(showClothes&&!apparel.test(head(tag))&&!cosplay.test(head(tag))){
-      if(effective!==undefined||costume)tag=append(tag,visibleComicOutfit(withComicCostume(effective??'',costume),frame));
+      if(effective!==undefined||costume)tag=append(tag,outfitForFrame(withComicCostume(effective??'',costume)));
     }
-    const costumeVisible=outfit!==''&&(worn!==undefined?clothingVisible!==false&&!!worn:
+    const costumeVisible=frameOutfit !== undefined ? !!knownWardrobes[index] : outfit!==''&&(worn!==undefined?clothingVisible!==false&&!!worn:
       selected===undefined?showClothes:clothingVisible!==false&&!!selected);
+    if (knownWardrobes[index]) knownWardrobes[index] = translate(knownWardrobes[index]!);
     if (context.automaticV2Exclusions) exclusionSubjects.push({ panel, visibleClothing: costumeVisible, wardrobe: knownWardrobes[index] });
-    tag=costumeTag(tag,costumeVisible?costume:null);
+    tag=costumeTag(translate(tag),costumeVisible?costume:null);
     if(panel?.trim()&&!head(tag).includes(panel.trim()))tag=panel.trim()+' '+tag;
-    return {...plain,tag,...(negative?.trim()?{negative:negative.trim()}: {})};
+    return {...plain,tag,...(negative?.trim()?{negative:translate(negative.trim())}: {})};
   });
   if (context.automaticV2Exclusions) return applyComicCharacterExclusions(result, exclusionSubjects);
   return result.map((character,index)=>{
@@ -234,10 +332,21 @@ export function finalizeComicCharacters(characters:readonly ImageCharacterPrompt
 /** Requests completing out of order never restore an older wardrobe or send
  * later facts to an earlier picture. Original source positions own the records. */
 export class ComicWardrobeLedger {
+  readonly timed = new Map<string,{ point: TimedVisualChange; name: string; retired: string[]; item?: string }>();
   private records=new Map<number,ComicOutfits>();
   private costumes=new Map<number,ComicCostumes>();
   private wear=new Map<number,ComicWear>();
   before(line:number):ComicOutfits{return Object.assign({},...([...this.records].filter(([at])=>at<line).sort(([a],[b])=>a-b).map(([,value])=>value)));}
+  hasTimedAt(line:number):boolean { return [...this.timed.values()].some(({point}) => point.sourceLine === line); }
+  retiredThrough(line:number,outfits:ComicOutfits):Record<string,string[]> {
+    const result: Record<string,string[]> = Object.create(null);
+    for (const {point,name,retired} of this.timed.values()) {
+      if (point.sourceLine > line || !retired.length) continue;
+      const active = parts(outfits[name] ?? '').map(garmentKey);
+      (result[name] ??= []).push(...retired.filter(item => !active.includes(garmentKey(item))));
+    }
+    return result;
+  }
   costumesBefore(line:number):ComicCostumes{return Object.assign({},...([...this.costumes].filter(([at])=>at<line).sort(([a],[b])=>a-b).map(([,value])=>value)));}
   wearBefore(line:number,base:ComicWear):ComicWear {
     const result=Object.assign(Object.create(null) as ComicWear,base);

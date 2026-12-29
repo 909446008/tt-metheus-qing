@@ -1,10 +1,12 @@
+import { comparableGarment } from '@/comic/wardrobe';
 import type { RenderProfile } from '@/autoTag/renderProfile';
 import { normalizeOrientation, type Orientation } from '@/backends/size';
 import type { TargetSegment } from '@/autoTag/clean';
-import { parseVisualState, type VisualState } from '@/autoTag/visualArchive';
+import { parseVisualState, type TimedVisualChange, type VisualState } from '@/autoTag/visualArchive';
 import { FORBIDDEN_SUBTAG, serializeImageTag } from '@/st/imageTagRegex';
 import { readComicCosplay, type ComicCosplay } from '@/comic/costume';
-import { parseWardrobePatch, parseWardrobeWear, withoutWearRemovals, type WardrobePatch, type WardrobeWear } from '@/comic/wardrobe';
+import { isWardrobeRef, parseWardrobeEdits, parseWardrobePatch, parseWardrobeWear, withoutWearRemovals, type TimedWardrobeEdit, type WardrobeEdits, type WardrobePatch, type WardrobeWear } from '@/comic/wardrobe';
+import { normalizeVocabularyTags } from '@/state/tagVocabulary';
 import {
   CHAR_TAG_FIELDS,
   type CharTagField,
@@ -21,16 +23,27 @@ export interface ImageCharacterPrompt {
   /** Complete temporary clothing update; outfit alone describes the visible crop. */
   wardrobe?: string;
   outfitView?: string;
+  outfitRefs?: string[];
+  /** Fast comic: one source for this panel's clothing, in model-selected order. */
+  clothing?: ({ id: string; state?: string } | { text: string; replaces?: string[] })[];
+  /** Render-only equivalents for literal Chinese archive phrases in this panel. */
+  visualTranslations?: Record<string,string>;
+  frameOutfit?: string;
+  wardrobeEdits?: WardrobeEdits;
+  invalidWardrobe?: true;
   wardrobePatch?: WardrobePatch;
   wear?: WardrobeWear;
   cosplay?: ComicCosplay|null;
   panel?: string;
   clothingVisible?: boolean;
+  clothingHidden?: 'occluded';
   /** Internal V1 panel description used only for crop-aware wardrobe completion. */
   framing?: string;
 }
 
 export interface ImageInsertion {
+  fastLook?: true;
+  directClothing?:true;
   slotId?: string;
   renderProfile?: RenderProfile;
   /** Optional context for later analysis. Never sent to the image backend. */
@@ -38,6 +51,10 @@ export interface ImageInsertion {
   /** The depicted moment precedes the marker's end-of-segment wardrobe state. */
   earlyFrame?: true;
   stateSourceLine?: number;
+  wardrobeSource?: string;
+  wardrobePositions?: Record<string,string>;
+  timedWardrobe?: TimedWardrobeEdit[];
+  wardrobePoints?: TimedVisualChange[];
   interactions?: ComicInteraction[];
   /** 模型选择的目标正文位置 ID。 */
   position: string;
@@ -89,7 +106,7 @@ export type MarkerTargets = ReadonlyMap<string, { position: string; positions: r
 /** AI 输出的单条角色变更(宽松形状;解析后字段全部合法才保留)。 */
 export interface CharChange {
   name: string;
-  /** 'new' = 建档;其余为字段名/整串/自然语言。 */
+  /** 'new' = 建档;其余为外貌字段名或自然语言。 */
   field: CharTagHistoryField;
   value: string;
   /** 自然语言外貌句(new 建档时可附带)。 */
@@ -105,16 +122,8 @@ export interface CharChange {
 }
 
 const HISTORY_FIELDS: ReadonlySet<string> = new Set([
-  'fandom',
-  'sex',
-  'hair',
-  'eyes',
-  'skin',
-  'body',
-  'extra',
-  'outfit',
+  ...CHAR_TAG_FIELDS,
   'new',
-  'raw',
   'nl',
 ]);
 
@@ -165,7 +174,41 @@ function jsonObjects(raw: string): string[] {
   return candidates;
 }
 
-function parseObject(raw: string): Record<string, unknown> {
+// Only accept complete plans, never a character/changes object inside an unfinished page.
+function readImageResponse(raw:string):Record<string,unknown> {
+  const text=raw.replace(/<think(?:ing)?\b[\s\S]*?<\/think(?:ing)?>/gi,'').trim();
+  let first:Record<string,unknown>|undefined;
+  let start=-1, quoted=false, escaped=false, depth=0;
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(!depth){
+      if(c!=='{'&&c!=='[')continue;
+      start=i; depth=1; continue;
+    }
+    if(quoted){
+      if(escaped)escaped=false;
+      else if(c==='\\')escaped=true;
+      else if(c==='"')quoted=false;
+      continue;
+    }
+    if(c==='"'){quoted=true;continue;}
+    if(c==='{'||c==='[') depth++;
+    if((c!=='}'&&c!==']')||--depth)continue;
+    let value;
+    try {value=JSON.parse(text.slice(start,i+1));} catch {continue;}
+    if(Array.isArray(value)){
+      if(value.length && value.every(page=>page && typeof page.position==='string' && typeof (page.tag??page.prompt)==='string'))return {images:value};
+      continue;
+    }
+    if(Array.isArray(value.images))return value;
+    first??=value;
+  }
+  if(depth)throw new Error('AI 返回的 JSON 未结束，可能达到输出上限');
+  if(first)return first;
+  throw new Error('AI 没有返回可解析的 JSON 对象');
+}
+
+export function parseObject(raw: string): Record<string, unknown> {
   for (const candidate of jsonObjects(raw)) {
     try {
       const value: unknown = JSON.parse(candidate);
@@ -196,7 +239,7 @@ function sanitizeContent(
   return text;
 }
 
-function sanitizeCharacters(value: unknown, imageIndex: number): ImageCharacterPrompt[] {
+function sanitizeCharacters(value: unknown, imageIndex: number, numberedWardrobe: boolean, fastLook: boolean, evidence?:Record<string,string>): ImageCharacterPrompt[] {
   if (!Array.isArray(value)) return [];
   const characters: ImageCharacterPrompt[] = [];
   for (let index = 0; index < value.length && characters.length < 32; index += 1) {
@@ -223,16 +266,82 @@ function sanitizeCharacters(value: unknown, imageIndex: number): ImageCharacterP
       const wardrobePatch = parseWardrobePatch(item.wardrobePatch);
       if (wardrobePatch && Object.entries(wardrobePatch).every(([from, to]) =>
         !FORBIDDEN_SUBTAG.test(from) && (to === null || !FORBIDDEN_SUBTAG.test(to)))) optional.wardrobePatch = wardrobePatch;
+      if (numberedWardrobe) {
+        const rawTranslations = item.visualTranslations;
+        if (fastLook && rawTranslations && typeof rawTranslations === 'object' && !Array.isArray(rawTranslations)) {
+          const pairs = Object.entries(rawTranslations).slice(0,16).filter(([from,to]) =>
+            from.length <= 350 && /\p{Script=Han}/u.test(from) && !/[<>\r\n]/.test(from) &&
+            typeof to === 'string' && to.length <= 350 && /[A-Za-z]/.test(to) && !/[<>\r\n{}\[\]]|::|\p{Script=Han}/u.test(to),
+          );
+          if (pairs.length) optional.visualTranslations = Object.fromEntries(pairs.map(([from,to])=>[from.trim(),to.trim()]));
+        }
+        if (item.clothingHidden === 'occluded') optional.clothingHidden = 'occluded';
+        const edits = parseWardrobeEdits(item.wardrobeEdits,evidence);
+        if (edits) optional.wardrobeEdits = edits;
+        else if (item.wardrobeEdits && Object.keys(item.wardrobeEdits).length) optional.invalidWardrobe=true;
+        if (Array.isArray(item.outfitView) && item.outfitView.length <= 32 &&
+            item.outfitView.every(ref => typeof ref === 'string' && isWardrobeRef(ref))) {
+          optional.outfitRefs = [...new Set(item.outfitView)];
+        }
+        if (fastLook && Array.isArray(item.clothing) && item.clothing.length <= 24) {
+          const clothing = item.clothing.flatMap<NonNullable<ImageCharacterPrompt['clothing']>[number]>(piece => {
+            if(typeof piece==='string')piece={id:piece};
+            if (!piece || typeof piece !== 'object') return [];
+            const { id, text, state, replaces } = piece as Record<string, unknown>;
+            const phrase = (value: unknown) => typeof value === 'string' && value.length <= 350 && !FORBIDDEN_SUBTAG.test(value) ? value.trim() : '';
+            if (typeof id === 'string' && isWardrobeRef(id.trim().toLowerCase())) return [{ id:id.trim().toLowerCase(), ...(phrase(state) ? { state: phrase(state) } : {}) }];
+            const value = phrase(text);
+            if (!value) return [];
+            const from = Array.isArray(replaces) ? replaces.filter((ref): ref is string => typeof ref === 'string' && isWardrobeRef(ref)) : [];
+            return [{ text: value, ...(from.length ? { replaces: from } : {}) }];
+          });
+          if (clothing.length || item.clothing.length === 0) optional.clothing = clothing;
+        }
+      }
       const wear = parseWardrobeWear(item.wear);
       if (wear) optional.wear = item.wardrobePatch != null && !optional.wardrobePatch && optional.wardrobe === undefined ? withoutWearRemovals(wear) : wear;
       if(typeof item.clothingVisible==='boolean')optional.clothingVisible=item.clothingVisible;
       const cosplay=readComicCosplay(item.cosplay);if(item.cosplay===null||cosplay)optional.cosplay=item.cosplay===null?null:cosplay;
-      if (name && tag) characters.push({ name, tag, nl, ...optional });
+      if (name && (tag || optional.wardrobeEdits || optional.outfitRefs || optional.clothing)) characters.push({
+        name, tag: fastLook ? normalizeVocabularyTags(tag) : tag, nl, ...optional,
+      });
     } catch {
       // A malformed character prompt must not discard an otherwise valid image plan.
     }
   }
   return characters;
+}
+
+function locateWardrobeEdits(characters: ImageCharacterPrompt[], sourceLine: number, own: TargetSegment[],
+  target: TargetSegment[], prefix: readonly TargetSegment[], fast=false): TimedWardrobeEdit[] {
+  const timed: TimedWardrobeEdit[] = [];
+  const earlier = target.filter(segment => segment.sourceLine < sourceLine);
+  for (const character of characters) {
+    for (const [id, edit] of Object.entries(character.wardrobeEdits ?? {})) {
+      const matches = (segment: TargetSegment) => comparableGarment(segment.text).includes(comparableGarment(edit.quote));
+      const exact = edit.sourcePosition ? target.find(segment => segment.id === edit.sourcePosition) : undefined;
+      // A batch may introduce an item on its first page but quote a later paragraph.
+      // Never move a removal or replacement, or guess between repeated passages.
+      if (fast && edit.kind === 'add') {
+        const hits = edit.sourcePosition ? (exact && matches(exact) ? [exact] : []) : [...prefix,...target].filter(matches);
+        if (hits.length === 1 && hits[0].sourceLine > sourceLine) {
+          timed.push({sourceLine:hits[0].sourceLine,name:character.name,id,edit});
+          delete character.wardrobeEdits![id];
+          continue;
+        }
+      }
+      if (edit.sourcePosition && (!exact || exact.sourceLine > sourceLine || !matches(exact))) {
+        // Let the resolver reject this edit without applying companion removal flags.
+        continue;
+      }
+      if (exact?.sourceLine === sourceLine || !exact && own.some(matches)) continue;
+      const eligible = exact ? [exact] : [...prefix, ...earlier].filter(matches);
+      if (eligible.length !== 1) continue;
+      timed.push({sourceLine:eligible[0].sourceLine,name:character.name,id,edit});
+      delete character.wardrobeEdits![id];
+    }
+  }
+  return timed;
 }
 
 function sanitizePosition(value: unknown, index: number): string {
@@ -242,17 +351,17 @@ function sanitizePosition(value: unknown, index: number): string {
   return position;
 }
 
-function sanitizeInteractions(value: unknown, index: number): ComicInteraction[] {
+function sanitizeInteractions(value: unknown, index: number, single = false): ComicInteraction[] {
   if (!Array.isArray(value)) return [];
   return value.slice(0, 16).flatMap(item => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
     try {
       const read = (key: string) => sanitizeContent(item[key], 'interactions.' + key, index);
-      const panel = read('panel'), source = read('source'), target = read('target');
+      const panel = single ? '' : read('panel'), source = read('source'), target = read('target');
       const optional = (key: string) => { try { return read(key); } catch { return ''; } };
       const sourcePose = optional('sourcePose'), targetPose = optional('targetPose'), rawAction = optional('action').toLowerCase();
       const action = /^[a-z][a-z0-9 -]{0,39}$/.test(rawAction) ? rawAction : '';
-      if (!panel || !source || !target || source === target || (!sourcePose && !targetPose && !action)) return [];
+      if ((!single && !panel) || !source || !target || source === target || (!sourcePose && !targetPose && !action)) return [];
       return [{ panel, source, target, sourcePose, targetPose,
         ...(action ? { action } : {}), mutual: item.mutual === true }];
     } catch {
@@ -268,15 +377,28 @@ function sanitizeInteractions(value: unknown, index: number): ComicInteraction[]
  * changes 全程宽容:单条坏就丢弃,绝不连累 images——角色档案漏一条只是这个角色本轮
  * 没锚定,为它作废整次输出会连图一起没有,那是更坏的结果。
  */
+export type ComicWardrobeOptions = {
+  firstPerson?: boolean;
+  tail?: string;
+  prefix?: readonly TargetSegment[];
+  fastLook?: boolean;
+  wardrobeMode?: 'floor' | 'classic';
+};
+
 export function parseImagePlan(
   raw: string,
   segments: TargetSegment[],
   minImages: number,
   maxImages: number,
   markerTargets?: MarkerTargets,
-  requireCompleteAppearance = false,
+  wardrobeOrRequireComplete?: boolean | ComicWardrobeOptions,
+  requireCompleteAppearanceArg = false,
 ): ImagePlan {
-  const parsed = parseObject(raw);
+  const numberedWardrobe = typeof wardrobeOrRequireComplete === 'boolean' ? undefined : wardrobeOrRequireComplete;
+  const requireCompleteAppearance = typeof wardrobeOrRequireComplete === 'boolean'
+    ? wardrobeOrRequireComplete
+    : requireCompleteAppearanceArg;
+  const parsed = readImageResponse(raw);
   if (!Array.isArray(parsed.images)) throw new Error('AI 返回的 JSON 缺少 images 数组');
   const normalizedMax = Math.max(1, Math.floor(Number(maxImages)) || 1);
   const normalizedMin = Math.min(
@@ -285,6 +407,8 @@ export function parseImagePlan(
   );
   const positions = new Map(segments.map(segment => [segment.id, segment.sourceLine]));
 
+  const direct=numberedWardrobe?.fastLook && numberedWardrobe.wardrobeMode==='floor';
+  const wardrobeEvidence = numberedWardrobe?.fastLook && !numberedWardrobe.wardrobeMode ? Object.fromEntries(segments.map(s=>[s.id,s.text])) : undefined;
   const images: ImageInsertion[] = [];
   for (let index = 0; index < parsed.images.length; index += 1) {
     const item = parsed.images[index];
@@ -306,19 +430,33 @@ export function parseImagePlan(
     if (!tag) throw new Error(`images[${index}].tag 不能为空`);
     const nl = sanitizeContent(entry.nl, 'nl', index);
     const negative = sanitizeContent(entry.negative ?? entry.negative_prompt, 'negative', index);
-    const characters = sanitizeCharacters(entry.characters, index);
+    const characters = sanitizeCharacters(entry.characters, index, !!numberedWardrobe, !!numberedWardrobe?.fastLook, wardrobeEvidence);
+    if(direct)for(const c of characters){
+      delete c.wardrobeEdits;delete c.wardrobePatch;delete c.wardrobe;delete c.outfitRefs;
+      delete c.wear;delete c.clothing;delete c.outfitView;delete c.outfit;
+    }
     // 兼容模型按习惯返回 orientation / aspect 键
     const size = normalizeOrientation(entry.size ?? entry.orientation ?? entry.aspect);
     // 依据只是校验用的旁证:解析失败不该吃掉这张图,交给下面的 grounding 校验决定
     const evidence = typeof entry.evidence === 'string'
       ? entry.evidence.trim().replace(/[\r\n]+/g, ' ')
       : '';
-    const visualState = parseVisualState(entry.visualState);
-    const interactions = sanitizeInteractions(entry.interactions, index);
+    const group = numberedWardrobe && (marker ? segments.filter(segment => marker.positions.includes(segment.id)) : segments);
+    const own = group && group.filter(segment => segment.sourceLine <= sourceLine);
+    const timed = own && locateWardrobeEdits(characters,sourceLine,own,segments,numberedWardrobe?.prefix ?? [],numberedWardrobe?.fastLook);
+    const wardrobeSource = own && own.map(segment => segment.text).join('\n');
+    const wardrobePositions = own && Object.fromEntries(own.map(segment => [segment.id,segment.text]));
+    const stateGroup = marker ? group : own;
+    const visualState = parseVisualState(entry.visualState,stateGroup?.map(segment => segment.text).join('\n'),
+      stateGroup && Object.fromEntries(stateGroup.map(segment => [segment.id,segment.text])),numberedWardrobe?.wardrobeMode==='classic');
+    const interactions = sanitizeInteractions(entry.interactions, index, numberedWardrobe?.firstPerson);
     images.push({ position, sourceLine, tag, nl, negative, characters, size, evidence,
       ...(marker ? { groundingPositions: [...marker.positions] } : {}),
       ...(visualState ? { visualState } : {}),
+      ...(numberedWardrobe?.fastLook ? {fastLook:true as const} : {}),...(direct?{directClothing:true as const}:{}),
       ...(marker && position !== marker.position ? { earlyFrame: true, stateSourceLine: positions.get(marker.position) } : {}),
+      ...(wardrobeSource !== undefined ? { wardrobeSource, wardrobePositions } : {}),
+      ...(timed?.length ? {timedWardrobe:timed} : {}),
       ...(interactions.length ? { interactions } : {}) });
   }
 
@@ -329,10 +467,17 @@ export function parseImagePlan(
     );
   }
 
-  const visualState = parseVisualState(parsed.visualState);
+  const visualState = parseVisualState(parsed.visualState,numberedWardrobe &&
+    (numberedWardrobe.tail ?? segments.map(segment => segment.text).join('\n')),
+    numberedWardrobe && numberedWardrobe.tail === undefined ? Object.fromEntries(segments.map(segment => [segment.id,segment.text])) : undefined,numberedWardrobe?.wardrobeMode==='classic');
+  if(direct)for(const state of [visualState,...limitedImages.map(i=>i.visualState)]){
+    if(!state)continue;
+    delete state.wardrobeEdits;
+    for(const fields of Object.values(state.changes)){delete fields.outfit;delete fields.wear;}
+  }
   return {
     images: limitedImages,
-    changes: parseChanges(parsed.changes, positions, requireCompleteAppearance),
+    changes: parseChanges(parsed.changes, positions, !!numberedWardrobe?.fastLook, requireCompleteAppearance).filter(change => !numberedWardrobe || change.field !== 'outfit'),
     ...(visualState ? { visualState } : {}),
   };
 }
@@ -358,22 +503,25 @@ function firstPosition(positions: Map<string, number>): { position: string; sour
 }
 
 /** 建档字段:hair 与 eyes 是二次元身份锚点,缺任一条则该条建档不可用(调用方丢弃)。 */
-function parseNewFields(raw: Record<string, unknown>, requireCompleteAppearance: boolean): string | null {
+function parseNewFields(raw: Record<string, unknown>, comic: boolean, requireCompleteAppearance: boolean): string | null {
   const fields: Partial<Record<CharTagField, string>> = {};
   for (const field of CHAR_TAG_FIELDS) {
     const value = raw[field];
     const text = typeof value === 'string' ? value.trim().replace(/[\r\n]+/g, ' ') : '';
-    if (text) fields[field] = text;
+    if (text && (!comic || field !== 'outfit')) fields[field] = comic && field !== 'fandom' ? normalizeVocabularyTags(text) : text;
   }
-  if (requireCompleteAppearance
-    ? (!fields.sex || !fields.hair || !fields.eyes)
-    : (fields.fandom ? !fields.sex : (!fields.hair || !fields.eyes))) return null;
+  if (requireCompleteAppearance) {
+    if (!fields.sex || !fields.hair || !fields.eyes) return null;
+  } else if (fields.fandom) {
+    if (!fields.sex) return null;
+  } else if (comic ? !Object.keys(fields).some(field => field !== 'sex') : !fields.hair || !fields.eyes) return null;
   return JSON.stringify(fields);
 }
 
 function parseChanges(
   raw: unknown,
   positions: Map<string, number>,
+  comic: boolean,
   requireCompleteAppearance: boolean,
 ): CharChange[] {
   if (!Array.isArray(raw)) return [];
@@ -395,10 +543,10 @@ function parseChanges(
         ? (o.fields as Record<string, unknown>)
         : null;
     if (field === 'new') {
-      const parsedFields = fields ? parseNewFields(fields, requireCompleteAppearance) : null;
+      const parsedFields = fields ? parseNewFields(fields, comic, requireCompleteAppearance) : null;
       if (!parsedFields) continue;
       value = parsedFields;
-    }
+    } else if (comic && field !== 'fandom' && field !== 'nl') value = normalizeVocabularyTags(value);
     const nl = typeof o.nl === 'string' ? o.nl.trim() : '';
     const reason = typeof o.reason === 'string' ? o.reason.trim() : '';
     if (!value && !nl) continue;

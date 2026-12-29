@@ -8,6 +8,7 @@ export interface NaiAccount {
   totalAnlas: number | null;
   tier: number | null;
   active: boolean | null;
+  expiresAt?: number; // milliseconds
   usage: { percent: number; purchasedPercent: number | null; unavailable: boolean; secondsPerPercent: number | null } | null;
 }
 export class NaiAccountError extends Error {
@@ -37,7 +38,9 @@ export function parseNaiAccount(value: unknown): NaiAccount {
   const usage = percent === null ? null : { percent, purchasedPercent: integer(data.usage?.purchasedPercent),
     unavailable: data.usage?.isNegative === true, secondsPerPercent: integer(data.usage?.timeUntilNextPercent) };
   if (subscriptionAnlas === null && purchasedAnlas === null && !usage) throw new NaiAccountError('该接入点未返回余额或免费额度', 'unavailable');
-  return { subscriptionAnlas, purchasedAnlas, totalAnlas: subscriptionAnlas !== null && purchasedAnlas !== null ? subscriptionAnlas + purchasedAnlas : null,
+  const epoch = integer(data.expiresAt) ?? 0;
+  const expiresAt = epoch < 1e11 ? epoch * 1000 : epoch;
+  return { ...(expiresAt >= 1e12 && expiresAt < 1e13 ? { expiresAt } : {}), subscriptionAnlas, purchasedAnlas, totalAnlas: subscriptionAnlas !== null && purchasedAnlas !== null ? subscriptionAnlas + purchasedAnlas : null,
     tier: integer(data.tier), active: typeof data.active === 'boolean' ? data.active : null, usage };
 }
 

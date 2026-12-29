@@ -1,14 +1,22 @@
+import { onStopWork,trackWork,workEpoch } from '@/state/workControl';
+import { cancelWardrobeTasks,enqueueFloorWardrobe,waitPreviousWardrobe } from './floorWardrobe';
+import { clearAllGen } from '@/floor/genState';
+import { clearAutoGenerateFlags } from '@/floor/autoGenerate';
+import { reactive } from 'vue';
 import { startMarkedFloorGeneration } from '@/floor/generateSlot';
 import { handleMessageImagePrompts } from '@/autoTag/messagePrompts';
 import { slotKey } from '@/floor/genState';
 import { awaitTagPlan, runTagPlan } from '@/floor/tagPlanState';
-import { archivedOutfits, archivedWear, isAppearanceFieldLocked, readVisualArchive, saveVisualArchive, visualArchiveNote, visualLockNote, visualPointsForImages, visualStory, wardrobeChanges, wardrobeReferences } from '@/autoTag/visualArchive';
+import { wardrobeHistory, withCurrentHair, archivedOutfits, archivedWear, isAppearanceFieldLocked, mergeVisualChanges, readVisualArchive, saveVisualArchive, visualArchiveNote, visualLockNote, visualPointsForImages, visualStory, wardrobeChanges, wardrobeReferences } from '@/autoTag/visualArchive';
 import { cancelStreamSlot } from '@/autoTag/streamState';
+import { selectionNote } from './sceneRules';
 import { finalizeComicPlan } from '@/comic/plan';
+import { fitComicPage, protectedCaptions } from './comicCapacity';
 import { comicReasoningKey, comicReasoningOverride } from '@/api/comicReasoning';
 import { planChangeOps } from '@/autoTag/changeOps';
 import { beginStreamSession, feedStreamText, finishStreamInput, markStreamHostFinished, streamRecoveryTarget, reconcileStreamFloor, cancelStreamSessions, stopCurrentStream, invalidateStreamOwners } from '@/autoTag/streamRunner';
 import { StreamInput } from '@/autoTag/streamInput';
+import { remindStoryRequest } from './markerInjection';
 import { recordStreamDiagnostic } from '@/autoTag/diagnostics';
 import { captureRenderProfile } from '@/autoTag/renderProfile';
 import { requestCompletion, requestViaMainApi } from '@/api/client';
@@ -19,6 +27,16 @@ import {
   type PositionedCharOp,
 } from '@/autoTag/charAnchors';
 import { prepareTargetText } from '@/autoTag/clean';
+import {
+  assignFocusImages,
+  buildFocusTaskNote,
+  buildWholeTaskNote,
+  focusStripTags,
+  groupFocusSegments,
+  injectFocusedTags,
+  type FocusInjection,
+  type FocusSelection,
+} from '@/autoTag/focusPlan';
 import { beginGeneration, clearGeneration, consumeGeneration } from '@/autoTag/generationGate';
 import { autoTagProfile, buildAutoTagMessages, captureAutoTagEnvironment } from '@/autoTag/prompt';
 import { rebaseImagePositions, type RebaseReport } from '@/autoTag/rebase';
@@ -44,7 +62,15 @@ import {
   consumeAutoGenerate,
   markForAutoGenerate,
 } from '@/floor/autoGenerate';
-import { applyMessageText, ensureFloorRendered, type ApplyMessageResult } from '@/st/messageEdit';
+import { remapCollapsedSeqs } from '@/floor/collapseState';
+import { hasActiveGenInSwipe } from '@/floor/genState';
+import { BBI_IMAGE_EXTRA_KEY, readStore, remapSlotSeqs } from '@/floor/storage';
+import {
+  applyMessageText, isSameMessage,
+  ensureFloorRendered,
+  type ApplyMessageResult,
+  type MessageExtraUpdate,
+} from '@/st/messageEdit';
 import { getContext, isAiStoryMessage, type STMessage } from '@/st/context';
 import {
   hasImageTagTrace,
@@ -58,7 +84,14 @@ import {
 import { getTagGenChannel, isCurrentChatExcluded, settings } from '@/state/settings';
 
 const processed = new Set<string>();
+const floorModes=new WeakMap<STMessage,'classic'|'floor'>();
 const running = new Map<string, AbortController>();
+// Serialize writes to one floor. Keep individual cancellation tickets for queued cards.
+const waitingSlots = reactive(new Set<string>());
+export function waitingForSlot(chat:string,floor:number,seq:number){
+  return waitingSlots.has([chat,floor,seq].join('\u0000'));
+}
+const slotQueues = new Map<string,Map<number, {cancelled:boolean; task:Promise<void>}>>();
 let bound = false;
 let cancelBoundInput: (() => void) | undefined;
 const scheduled = new Set<ReturnType<typeof setTimeout>>();
@@ -128,7 +161,18 @@ interface RunOptions {
    * slotPlan.buildSlotTaskNote。分析基底同样剔除全部旧 tag,但强制输出恰好 1 张,
    * 且忽略本次 AI 的 changes(首次全量分析已为整楼建过档)。
    */
-  slot?: { seq: number; card?: SlotCardOwner };
+  slot?: { seq: number; card?: SlotCardOwner; firstPerson?: boolean };
+  /**
+   * 选段生成(楼层按钮的选段弹窗):只为用户选中的段落写 tag,相邻段落一组画一张。
+   * **保留本楼旧 tag**,新 tag 增量插入,旧图随序号平移(见 autoTag/focusPlan.ts 文件头)。
+   * 选段补图仅修改插图，不写角色或造型档案。
+   */
+  focus?: FocusSelection;
+  /**
+   * 整楼生成时用户写的画面要求(选段弹窗没选段落、但填了要求)。只在整楼模式生效:
+   * 单槽重写与选段各有自己的任务备注。数量与位置规则不变,仍由 AI 自选画面。
+   */
+  note?: string;
 }
 
 interface SlotCardOwner { chatId: string; swipeId: number; rawTag: string }
@@ -161,6 +205,8 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     manual: Boolean(opts.manual),
     replace: Boolean(opts.replace),
     slotSeq: opts.slot?.seq ?? null,
+    focusLines: opts.focus?.lines.length ?? null,
+    note: Boolean(opts.note?.trim()),
     chatId: context?.getCurrentChatId?.() ?? '',
     extensionEnabled: settings.enabled,
     autoTagEnabled: settings.autoTag.enabled,
@@ -229,10 +275,16 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     );
     return;
   }
+  const focus = opts.focus;
+  // 选段的行号是对着弹窗打开那一刻的正文算的;正文变过就不可信了,让用户重选,不猜
+  if (focus?.snapshot !== undefined && focus.snapshot !== rawSource) {
+    abort(floor, 'focus-stale', true, '选段之后本楼正文有变动，请重新打开选段窗口再选');
+    return;
+  }
   // 探测口径与按钮层同源(imageTagRegex.hasImageTagTrace):两侧漂移过一次——
   // 按钮只认开标签、这里认开也认闭,只剩 `</bbi_image>` 的楼就卡成「点了没反应」。
-  // 单槽重写以「本楼已有 tag」为前提,不受此闸门拦截。
-  if (hasImageTagTrace(rawSource) && !opts.replace && !slot) {
+  // 单槽重写以「本楼已有 tag」为前提,选段保留旧 tag 增量插入,都不受此闸门拦截。
+  if (hasImageTagTrace(rawSource) && !opts.replace && !slot && !focus) {
     abort(
       floor,
       'already-has-image-tag',
@@ -244,12 +296,16 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
   }
   // replace / slot:分析都基于剔除旧 tag 后的正文。写回时 replace 让旧 tag 随之消失,
   // slot 按 seq 原位替换——别的 tag 在写回基底里原样保留。
+  // focus 不剔除:旧 tag 在段落口径里整块遮掉(focusStripTags),sourceLine 仍是原文物理行。
   const source = opts.replace || slot ? stripImageTags(rawSource) : rawSource;
   if (!source.trim()) {
     abort(floor, 'empty-source', opts.manual, '本楼正文是空的（或只剩生图 tag），没有可分析的内容');
     return;
   }
-  const preparedTarget = prepareTargetText(source, settings.excludes.customStripTags);
+  const targetStripTags = focus
+    ? focusStripTags(settings.excludes.customStripTags)
+    : settings.excludes.customStripTags;
+  const preparedTarget = prepareTargetText(source, targetStripTags);
   if (!preparedTarget.segments.length) {
     abort(
       floor,
@@ -257,6 +313,18 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       opts.manual,
       '本楼正文清洗后没剩下叙事内容（可能被「剔除标签」名单或思维链/注释规则全删了），没有可分析的段落',
       { sourceLength: source.length },
+    );
+    return;
+  }
+  const focusGroups = focus
+    ? groupFocusSegments(preparedTarget.segments, focus.lines, focus.notes)
+    : null;
+  if (focus && !focusGroups?.length) {
+    abort(
+      floor,
+      'focus-invalid',
+      true,
+      focusGroups ? '没有选中任何段落' : '选中的段落在本楼正文里已找不到，请重新打开选段窗口再选',
     );
     return;
   }
@@ -288,6 +356,19 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
   running.get(runKey)?.abort();
   const controller = new AbortController();
   running.set(runKey, controller);
+  const endWork=trackWork(controller);
+  // 选段写回的注入结果(新槽位 seq + 旧槽位平移表)与放弃原因。对象壳同 parsed:
+  // buildNext 闭包里赋值,直接 let 会被 TS 收窄成 null。
+  const focusState: { injection: FocusInjection | null; failure: string } = {
+    injection: null,
+    failure: '',
+  };
+  // 选段撤标记只撤自己挂的那几枚(新槽位),同楼旧槽位的待消费标记不动
+  const releaseFocusMarks = () => {
+    for (const seq of focusState.injection?.newSeqs ?? []) {
+      consumeAutoGenerate(chatId, floor, message.swipe_id ?? 0, seq);
+    }
+  };
 
   try {
     // 单槽重写:库文本要包含本楼已落档的增量(首次全量分析建的档),否则 AI 会把
@@ -298,23 +379,29 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     // 纯本地渲染:建档由主请求在同一次输出里完成(changes 的 field="new")
     // 单槽重写:协议强制「恰好 1 张」,并把该槽位当前提示词与其余槽位摘要带给模型
     // (锚住同一个画面、别抢别人的画面)。min/max 要同时覆盖 build 的规则文案与下面的
-    // parse 校验,只改一处会自相矛盾。
-    // Snapshot all prompt-facing options before buildAutoTagMessages awaits host context
-    // (world info/persona/card). In particular, keep MOSS custom guidance stable if the
-    // user edits settings while this request is being assembled.
-    const promptOptions = {
+    // parse 校验,只改一处会自相矛盾。选段同理:恰好每组一张。
+    // Snapshot prompt-facing options before awaiting host context.
+    const promptBase = {
       ...settings.autoTag,
       prompts: { ...settings.autoTag.prompts },
-      ...(slot ? { minImages: 1, maxImages: 1 } : {}),
     };
+    const promptOptions = slot
+      ? { ...promptBase, minImages: 1, maxImages: 1 }
+      : focusGroups
+        ? { ...promptBase, minImages: focusGroups.length, maxImages: focusGroups.length }
+        : { ...promptBase, wardrobeMode: opts.manual ? promptBase.wardrobeMode : floorModes.get(message) ?? promptBase.wardrobeMode };
     // 协议形态开跑时快照一次:写协议、验收与收尾同一份,用户中途拨开关也不会前后不一
     const profile = autoTagProfile();
     const environment = captureAutoTagEnvironment(profile);
+    // Queued rewrites use the view selected at click time, not the old image's view.
+    if (slot?.firstPerson !== undefined) environment.nai.firstPerson = slot.firstPerson;
     const renderProfile = captureRenderProfile(environment.nai, environment.backend);
-    const anchors = resolveCharAnchors(entriesBefore, lockedNames,renderProfile.mode!=='illustration');
     const tags = settings.excludes.customStripTags;
     const fast = renderProfile.mode !== 'illustration' && environment.nai.comicAnalysisMode === 'fast';
     const useLocks = !slot || !!slot.card;
+    const priorTask=waitPreviousWardrobe(chatId,floor);
+    if (priorTask)await priorTask;
+    controller.signal.throwIfAborted();
     const visual = fast || useLocks && renderProfile.mode !== 'illustration'
       ? readVisualArchive(context.chat, floor, tags, slotMatch ? visualStory(rawSource.slice(0, slotMatch.index), tags).length : undefined,
         { includeLocks: useLocks, includePending: false })
@@ -324,9 +411,14 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       ? readVisualArchive(context.chat,context.chat.length,tags,undefined,{includePending:false}) : visual;
     const outfitLocks = useLocks ? activeLocks?.outfitLocks ?? {} : {};
     const appearanceLocks = useLocks ? activeLocks?.appearanceLocks ?? {} : {};
-    const note = [slot ? buildSlotTaskNote(rawSource, slot.seq) : '',
-      archive ? visualArchiveNote(fast ? archive : { facts:'', pending:'', changes: wardrobeReferences(archive.changes, anchors.entries,rawSource) }) : '',
-      visualLockNote(outfitLocks,appearanceLocks)].filter(Boolean).join('\n\n');
+    const anchors = resolveCharAnchors(fast ? withCurrentHair(entriesBefore,archive?.changes,appearanceLocks) : entriesBefore, lockedNames, renderProfile.mode !== 'illustration', fast, environment.backend !== 'nai' || profile.nl);
+    const slotSource = fast && slotMatch ? rawSource.slice(0,slotMatch.index + slotMatch[0].length) : rawSource;
+    const wardrobeRef = archive && wardrobeReferences(archive.changes, anchors.entries, slotSource, renderProfile.firstPerson ? context.name1 : undefined);
+    const note = [slot ? buildSlotTaskNote(slotSource, slot.seq, undefined, fast, renderProfile.mode === 'comic-v2' ? !!renderProfile.firstPerson : undefined) : focusGroups ? buildFocusTaskNote(focusGroups,false) : buildWholeTaskNote(opts.note ?? '',false),
+      fast && !slot && !focusGroups && archive && wardrobeHistory(context.chat,floor,tags,promptOptions.contextMessages,source,anchors.entries,archive.changes,archive.pending),
+      !slot && !focusGroups && selectionNote(promptOptions.sceneSelectionRules),
+      archive ? visualArchiveNote(fast ? { ...archive, scene: promptOptions.wardrobeMode==='floor' ? archive.scene : undefined, changes: mergeVisualChanges(archive.changes, wardrobeRef) } : { facts:'', pending:'', changes: wardrobeRef! },fast) : '',
+      visualLockNote(outfitLocks,appearanceLocks,fast && !slot?.card)].filter(Boolean).join('\n\n');
     const messages = await buildAutoTagMessages(
       context,
       floor,
@@ -337,6 +429,8 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       note,
       profile,
       environment,
+      'select-scenes',
+      focusGroups?.length ?? 0,
     );
     const channel = getTagGenChannel();
     const comicMode = environment.nai.comicAnalysisMode === 'simple' ? 'simple' : 'standard';
@@ -375,11 +469,13 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
           const candidate = parseImagePlan(
             raw,
             preparedTarget.segments,
-            promptOptions.minImages,
-            promptOptions.maxImages,
+            focusGroups ? 0 : promptOptions.minImages,
+            focusGroups ? Number.MAX_SAFE_INTEGER : promptOptions.maxImages,
             undefined,
+            renderProfile.mode === 'illustration' ? undefined : { fastLook: fast, wardrobeMode: promptOptions.wardrobeMode, firstPerson: renderProfile.firstPerson },
             environment.backend === 'webui' && environment.apiFlavor === 'metheus',
           );
+          if (focusGroups) candidate.images = assignFocusImages(candidate.images, focusGroups, false);
           // 单槽重写忽略本次 changes,不校验建档 nl —— 校验它会为一份会被丢弃的
           // changes 白白消耗重试次数。NAI 关了自然语言时协议不要 nl,也就不验。
           if (
@@ -408,6 +504,8 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         // 有重试时给 source 带上第几次,历史里两条记录一眼看出是重试关系
         const source = slot
           ? `重写提示词(第 ${floor} 楼 · 第 ${slot.seq + 1} 张${retries > 0 ? ` · 第 ${attempt + 1} 次` : ''})`
+          : focusGroups
+            ? `选段 tag(第 ${floor} 楼 · ${focusGroups.length} 组${retries > 0 ? ` · 第 ${attempt + 1} 次` : ''})`
           : retries > 0
             ? `自动 tag(第 ${floor} 楼 · 第 ${attempt + 1} 次)`
             : `自动 tag(第 ${floor} 楼)`;
@@ -422,6 +520,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
           await requestCompletion(channel, attemptMessages, {
             signal: controller.signal,
             source,
+            trace:[context.name2,chatId,floor],
             validate,
             ...(reasoningOverride?{reasoningOverride}:{}),
           });
@@ -429,6 +528,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
           await requestViaMainApi(attemptMessages, {
             signal: controller.signal,
             source,
+            trace:[context.name2,chatId,floor],
             validate,
           });
         }
@@ -483,7 +583,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     }
     // 单槽重写不落 changes:首次全量分析已为整楼建过档,这里再应用一次只会产生
     // 重复的建档/变更记录;库文本已含本楼增量(见上面 entriesBefore),AI 照抄即可。
-    const planOps = slot ? [] : planChangeOps(plan);
+    const planOps = slot || focusGroups ? [] : planChangeOps(plan);
     // 锁定角色(全局库)不接受 AI changes:丢弃,不写入楼层、不参与 @替换。
     // 重放侧 applyCharTagOps 也会按锁定名再拦一次(旧消息里可能已存这类 ops)。
     const effectiveOps = planOps.filter(({op}) => !lockedNames.has(op.name) &&
@@ -550,7 +650,14 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       for (const n of tagRes.unknown) unknownNames.add(n);
     }
     if (renderProfile.mode !== 'illustration') {
-      finalizeComicPlan(plan, anchors.entries, undefined, lockedNames, archivedOutfits(archive?.changes), !slot, true, outfitLocks, !slot && renderProfile.mode === 'comic-v2', archive && archivedWear(archive.changes),appearanceLocks);
+      finalizeComicPlan(plan, anchors.entries, undefined, lockedNames, archivedOutfits(archive?.changes), !slot && !focusGroups, true, outfitLocks, !slot && renderProfile.mode === 'comic-v2', archive && archivedWear(archive.changes),appearanceLocks);
+      if (fast && environment.backend==='nai' && renderProfile.mode==='comic-v2') {
+        const locked=protectedCaptions(lockedNames,outfitLocks,appearanceLocks,archive && archivedWear(archive.changes));
+        for(const image of plan.images) {
+          await fitComicPage(image,environment.nai,{channel,signal:controller.signal,trace:[context.name2,chatId,floor],locked});
+          controller.signal.throwIfAborted();
+        }
+      }
       if (!fast) {
         for (const image of plan.images) if (image.visualState) image.visualState.changes = wardrobeChanges(image.visualState.changes);
         if (plan.visualState) plan.visualState.changes = wardrobeChanges(plan.visualState.changes);
@@ -583,8 +690,10 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     // 先标记本次明确请求的槽位；保存成功即入队，不等待卡片显示。写回失败则撤销。
     // 单槽重写是用户在卡片上的显式意图(同提示词编辑弹窗的「应用并重新生成」),
     // 不受 autoTag.autoGenerate 开关约束,一律 force 出图。
+    // 选段的新槽位 seq 要等 buildNext 按落盘那一刻的正文算出来,标记在那里挂(见下)。
     const markSwipeId = message.swipe_id ?? 0;
-    const marked = plan.images.length > 0 && (settings.autoTag.autoGenerate || !!slot);
+    const marked =
+      plan.images.length > 0 && (settings.autoTag.autoGenerate || !!slot) && !focusGroups;
     if (marked) {
       if (slot) {
         markForAutoGenerate(chatId, floor, markSwipeId, slot.seq, 'force');
@@ -597,6 +706,12 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     // 正文在 buildNext 里基于「落盘那一刻的真实正文」现算:分析期间别的插件对正文的修改
     // (翻译/润色/追加状态栏/改写句子)全部保留,tag 按叙事行重新定位后照常注入。
     let rebaseNote = '';
+    // 选段写回的注入结果(新槽位 seq + 旧槽位平移表)与放弃原因见 focusState(在 try 外声明,
+    // catch 里也要靠它撤标记)。
+    const charDelta: MessageExtraUpdate = {
+      key: BBI_CHAR_EXTRA_KEY,
+      value: makeCharTagFloorDelta(floorOps, swipeId ?? 0),
+    };
     const result = await applyMessageText(
       floor,
       currentText => {
@@ -606,6 +721,33 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         if (slot) {
           if (parseImageTags(currentText)[slot.seq] !== slotRawTag) return null;
           return replaceImageTagAt(currentText, slot.seq, serializeImageTag(plan.images[0]));
+        }
+        // 选段:保留旧 tag,在当前正文上增量插入。分析期间正文被改过照样按叙事行重定位
+        // (旧 tag 同样遮掉,口径与开跑时一致)。
+        if (focusGroups) {
+          const rebased = rebaseImagePositions(
+            currentText,
+            preparedTarget.segments,
+            plan.images,
+            targetStripTags,
+          );
+          if (!rebased) return null;
+          const injected = injectFocusedTags(currentText, rebased.images);
+          if (!injected) return null;
+          // 要平移旧槽位时,在途出图认的还是旧 seq,出完会记到别的 tag 头上:让它们先跑完
+          const shifted = injected.seqMap.some((next, seq) => next !== seq);
+          if (shifted && hasActiveGenInSwipe(chatId, floor, markSwipeId)) {
+            focusState.failure =
+              '本楼有图片正在生成，插入新 tag 会打乱它们的序号；等这些图出完再选段生成';
+            return null;
+          }
+          rebaseNote = describeRebase(rebased.report);
+          focusState.injection = injected;
+          // buildNext 同步执行,落盘与触发重水合都在它之后,标记挂在这里来得及
+          if (settings.autoTag.autoGenerate) {
+            for (const seq of injected.newSeqs) markForAutoGenerate(chatId, floor, markSwipeId, seq);
+          }
+          return injected.text;
         }
         // replace 路径同样以当前正文为基底剔除旧 tag,不能用旧快照
         const base = opts.replace ? stripImageTags(currentText) : currentText;
@@ -626,15 +768,24 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       swipeId,
       message,
       // 单槽不写法:本楼角色增量与其它槽位图片都不归它管,不传 extraUpdate 即保持原样。
+      // 选段把旧图的 slotSeq 跟着平移——与正文同一次写回,不留半态。
       slot
         ? undefined
-        : {
-            key: BBI_CHAR_EXTRA_KEY,
-            value: makeCharTagFloorDelta(floorOps, swipeId ?? 0),
-          },
+        : focusGroups
+          ? currentMessage => {
+              const updates: MessageExtraUpdate[] = [];
+              const store = readStore(currentMessage);
+              const injection = focusState.injection;
+              if (store && injection) {
+                const next = remapSlotSeqs(store, markSwipeId, injection.seqMap, injection.newSeqs.length);
+                if (next !== store) updates.push({ key: BBI_IMAGE_EXTRA_KEY, value: next });
+              }
+              return updates;
+            }
+          : charDelta,
       { afterSave: () => {
         if (slot?.card) cancelStreamSlot(plan.images[0]?.slotId);
-        if (marked) startMarkedFloorGeneration(chatId, floor, markSwipeId);
+        if (marked || focusState.injection && settings.autoTag.autoGenerate) startMarkedFloorGeneration(chatId, floor, markSwipeId);
       } },
     );
     if (result === 'saved') {
@@ -642,17 +793,32 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         toastr.success(`已重写第 ${slot.seq + 1} 张的提示词，正在按新提示词出图`, '柏宝绘');
         return;
       }
-      if (archive) {
+      if (archive && !focusGroups) {
         const points = visualPointsForImages(source, tags, plan.images, true, plan.visualState);
         await saveVisualArchive(floor, chatId, message, swipeId, tags, archive.basis, points).catch(error => {
           console.warn('[柏宝绘] 当前造型记录保存失败', error);
         });
       }
+      const injection = focusState.injection;
+      if (injection) {
+        // key 口径同 floor/registry.ts(chatId|messageId|swipeId|seq)
+        remapCollapsedSeqs(`${chatId}|${floor}|${markSwipeId}|`, injection.seqMap, injection.newSeqs.length);
+      }
       recomputeCharTags();
       if (plan.images.length) void ensureFloorRendered(context, message, floor, chatId);
       if (rebaseNote) console.info(`[柏宝绘] 第 ${floor} 楼 tag 位置重定位:${rebaseNote}`);
-      if (plan.images.length) {
-        toastr.success(`已在第 ${floor} 楼插入 ${plan.images.length} 个生图 tag`, '柏宝绘');
+      if (focusGroups) {
+        toastr.success(
+          `已为第 ${floor} 楼选中的 ${focusGroups.length} 组段落插入 ${plan.images.length} ${renderProfile.mode !== 'illustration' ? '页漫画分镜' : '个生图 tag'}`,
+          '柏宝绘',
+        );
+      } else if (plan.images.length) {
+        toastr.success(
+          renderProfile.mode !== 'illustration'
+            ? `已在第 ${floor} 楼插入 ${plan.images.length} 页漫画分镜`
+            : `已在第 ${floor} 楼插入 ${plan.images.length} 个生图 tag`,
+          '柏宝绘',
+        );
       } else if (opts.manual) {
         toastr.info('模型认为本楼没有值得插图的画面', '柏宝绘');
       } else {
@@ -665,10 +831,16 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       if (slot) consumeAutoGenerate(chatId, floor, markSwipeId, slot.seq);
       else clearAutoGenerateForFloor(chatId, floor);
     }
+    releaseFocusMarks();
     console.info(`[柏宝绘] 第 ${floor} 楼放弃写入生图 tag：${result}`);
     // 单槽重写的放弃原因与全量不同:正文其它部分改没改不重要,关键是这一条 tag 被改过
     if (slot && result === 'build-failed') {
       toastr.warning('这张图的提示词在生成期间已被改动，本次没有覆盖它', '柏宝绘');
+    } else if (focusGroups && result === 'build-failed') {
+      toastr.warning(
+        focusState.failure || '本楼正文在生成期间被大幅改写，选中的段落已对不上，本次没有写入',
+        '柏宝绘',
+      );
     } else {
       toastr.warning(ABANDON_REASON[result] ?? '本次没有写入生图 tag', '柏宝绘');
     }
@@ -676,14 +848,16 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     // 请求失败或被切换聊天取消时允许同一正文在后续重新渲染后重试。
     processed.delete(identity);
     // 异常发生在挂标记之后时(如保存失败回滚),撤销本楼标记,不留残留。
-    // 单槽只撤自己那一枚:clearAutoGenerateForFloor 会连累同楼其它槽位的待消费标记。
+    // 单槽/选段只撤自己挂的:clearAutoGenerateForFloor 会连累同楼其它槽位的待消费标记。
     if (slot) consumeAutoGenerate(chatId, floor, swipeId ?? 0, slot.seq);
+    else if (focus) releaseFocusMarks();
     else clearAutoGenerateForFloor(chatId, floor);
     if (controller.signal.aborted) return;
     const message = error instanceof Error ? error.message : String(error);
     console.error(`[柏宝绘] 第 ${floor} 楼自动生成 tag 失败`, error);
     toastr.error(message, '柏宝绘自动 tag 失败');
   } finally {
+    endWork();
     if (running.get(runKey) === controller) running.delete(runKey);
   }
 }
@@ -695,6 +869,8 @@ function cancelAll(): void {
   scheduled.clear();
   for (const controller of running.values()) controller.abort();
   running.clear();
+  for (const queue of slotQueues.values()) for (const ticket of queue.values()) ticket.cancelled=true;
+  slotQueues.clear();waitingSlots.clear();
 }
 
 /** Cancel model-backed tag work when the prompt source changes. */
@@ -720,8 +896,20 @@ function scheduleForGeneratedFloor(floor: number, chatId: string): void {
  * 楼层按钮的手动入口。replace=true 用于「已有 tag 重新生成」:
  * 剔除旧 tag → 分析 → 写回新 tag(旧 tag 随写回消失,旧图留在卡片历史)。
  */
-export async function requestFloorTags(floor: number, opts: { replace?: boolean } = {}): Promise<void> {
-  await runForFloor(floor, { manual: true, replace: opts.replace });
+export async function requestFloorTags(
+  floor: number,
+  opts: { replace?: boolean; note?: string } = {},
+): Promise<void> {
+  await runForFloor(floor, { manual: true, replace: opts.replace, note: opts.note });
+}
+
+/**
+ * 选段生成的手动入口(楼层按钮 → 选段弹窗):只为选中的段落写 tag,相邻段落合成一张,
+ * 不相邻的各画一张;本楼旧 tag 与旧图全部保留。lines 是 focusPlan.prepareFocusTarget
+ * 口径的 sourceLine(原文物理行号)。
+ */
+export async function requestFocusedFloorTags(floor: number, selection: FocusSelection): Promise<void> {
+  await runForFloor(floor, { manual: true, focus: selection });
 }
 
 /**
@@ -737,7 +925,34 @@ export async function requestFloorTags(floor: number, opts: { replace?: boolean 
  * 一字不动,旧图留在该槽位历史里。本次 AI 输出的 changes 一律忽略(首次全量分析时已建档)。
  */
 export async function requestSlotTag(floor: number, seq: number, card?: SlotCardOwner): Promise<void> {
-  await runForFloor(floor, { manual: true, slot: { seq, card } });
+  const ctx=getContext(), message=ctx?.chat[floor];
+  if (!ctx || !message) return;
+  const firstPerson = !!settings.nai.firstPerson;
+  const chatId=ctx.getCurrentChatId(), swipe=message.swipe_id??0, original=parseImageTags(message.mes)[seq];
+  const key=chatId+'\u0000'+floor;
+  const queue=slotQueues.get(key) ?? new Map<number,{cancelled:boolean; task:Promise<void>}>();
+  const existing=queue.get(seq);
+  if(existing)return existing.task;
+  slotQueues.set(key,queue);
+  const previous=[...queue.values()].at(-1);
+  const ticket={cancelled:false,task:Promise.resolve()};
+  queue.set(seq,ticket);
+  ticket.task=(async()=>{
+    if(previous){
+      const waitKey=key+'\u0000'+seq;
+      waitingSlots.add(waitKey);
+      await previous.task.catch(()=>undefined);
+      if(slotQueues.get(key)===queue)waitingSlots.delete(waitKey);
+    }
+    const live=getContext(), current=live?.chat[floor];
+    if(ticket.cancelled || !current || live?.getCurrentChatId()!==chatId || !isSameMessage(current,message) ||
+      (current.swipe_id??0)!==swipe || parseImageTags(current.mes)[seq]!==original) return;
+    await runForFloor(floor, { manual: true, slot: { seq, card, firstPerson } });
+  })().finally(()=>{
+    queue.delete(seq);
+    if(!queue.size && slotQueues.get(key)===queue)slotQueues.delete(key);
+  });
+  return ticket.task;
 }
 
 export function requestCardSlotTag(floor: number, seq: number, owner: SlotCardOwner): Promise<void> {
@@ -745,10 +960,14 @@ export function requestCardSlotTag(floor: number, seq: number, owner: SlotCardOw
   return awaitTagPlan(key)??runTagPlan(key,()=>requestSlotTag(floor,seq,owner));
 }
 
-/** 中止某楼在途的 tag 请求(全量分析与单槽重写共用同一把「每楼一把」的锁)。 */
-export function cancelFloorTags(floor: number): void {
-  const chatId = getContext()?.getCurrentChatId?.() ?? '';
-  running.get(`${chatId}\u0000${floor}`)?.abort();
+export function cancelFloorTags(floor: number, seq?:number): void {
+  const key=(getContext()?.getCurrentChatId?.() ?? '')+'\u0000'+floor;
+  const queue=slotQueues.get(key);
+  if(queue){
+    for(const [id,ticket] of queue)if(seq===undefined||seq===id)ticket.cancelled=true;
+    if(seq!==undefined && queue.keys().next().value!==seq)return;
+  }
+  running.get(key)?.abort();
 }
 
 /** Only pair automatic tagging with the final render of a real ST generation. */
@@ -773,15 +992,26 @@ export function bindAutoTagging(): void {
   let lastChatId = context.getCurrentChatId();
   let input: StreamInput | undefined;
   let inputGeneration = 0;
+  let turnMode=settings.autoTag.wardrobeMode;
   const cancelInput = () => { inputGeneration++; input?.stop(); };
   cancelBoundInput = cancelInput;
+  onStopWork(()=>{
+    cancelInput();cancelAll();cancelStreamSessions();cancelWardrobeTasks();
+    clearAutoGenerateFlags();clearAllGen();
+  });
   const finalize = (floor: number, type: unknown, source: string) => {
     const chatId = getContext()?.getCurrentChatId?.() ?? '';
     if (!Number.isInteger(floor) || floor < 0 || !consumeGeneration(chatId, type)) return;
     input?.stop();
+    const epoch=workEpoch();
+    const message=getContext()?.chat[floor];
+    if(message&&turnMode)floorModes.set(message,turnMode);
+    if(turnMode==='floor'&&settings.enabled&&settings.autoTag.enabled&&settings.defaultBackend==='nai'&&
+       settings.nai.comicMode&&settings.nai.comicAnalysisMode==='fast'&&!isCurrentChatExcluded())
+      void enqueueFloorWardrobe(chatId,floor);
     diagnostic('stream:finalize', { chatId, floor, type, source });
     if (settings.autoTag.promptSource !== 'message' && settings.autoTag.streamGen) {
-      void reconcileStreamFloor(floor, chatId).then(handled => { if (!handled) scheduleForGeneratedFloor(floor, chatId); })
+      void reconcileStreamFloor(floor, chatId).then(handled => { if (epoch===workEpoch()&&!handled) scheduleForGeneratedFloor(floor, chatId); })
         .catch(error => { diagnostic('stream:reconcile-failed', String(error)); toastr.warning('流式配图落位失败，正文保持可读，请查看配图日志', '柏宝绘'); });
     } else scheduleForGeneratedFloor(floor, chatId);
   };
@@ -828,9 +1058,10 @@ export function bindAutoTagging(): void {
       diagnostic('GENERATION_STARTED', { chatId, type, dryRun, eligible, options });
       beginGeneration(chatId, type, dryRun);
       if (eligible && settings.autoTag.promptSource !== 'message') {
+        turnMode=settings.autoTag.wardrobeMode;
         beginStreamSession(chatId, typeof type === 'string' ? type : 'normal');
         const generation = ++inputGeneration;
-        input?.begin({ chatId, type: String(type),
+        input?.begin({ chatId, type: String(type), remind: remindStoryRequest,
           valid: () => Boolean(generation === inputGeneration && settings.enabled && settings.autoTag.enabled && settings.autoTag.promptSource !== 'message' && settings.autoTag.streamGen && !isCurrentChatExcluded() && getContext()?.getCurrentChatId() === chatId),
           text: feedStreamText, done: finishStreamInput, hostDone: markStreamHostFinished, recover });
       }
@@ -868,7 +1099,7 @@ export function bindAutoTagging(): void {
   context.eventSource.on(events.CHAT_CHANGED, (...args: unknown[]) => {
     diagnostic('CHAT_CHANGED', { args, currentChatId: getContext()?.getCurrentChatId?.() ?? '' });
     const chatId = getContext()?.getCurrentChatId();
-    if (chatId !== lastChatId) { inputGeneration++; input?.stop(); cancelAll(); cancelStreamSessions(chatId); }
+    if (chatId !== lastChatId) { inputGeneration++; input?.stop(); cancelAll(); cancelWardrobeTasks(); cancelStreamSessions(chatId); }
     lastChatId = chatId;
   });
 }

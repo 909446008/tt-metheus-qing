@@ -1,3 +1,5 @@
+import { startTrace } from '@/autoTag/trace';
+import { withWork } from '@/state/workControl';
 import { getContext } from '@/st/context';
 import type { ApiChannel } from '@/state/settings';
 import { buildVertexRequest, vertexModelList, geminiText } from './vertex';
@@ -65,6 +67,7 @@ export interface RequestOptions {
    * 不传也不影响请求本身,历史里显示为「未标注」。
    */
   source?: string;
+  trace?:[string,string,number];
   /**
    * 调用方验收回调:拿到文本后、记入历史前执行。
    *
@@ -158,12 +161,26 @@ async function withTimeout<T>(
 /**
  * 发起一次补全请求,返回文本内容。
  */
+async function trackedRequest(opts:RequestOptions,run:(options:RequestOptions)=>Promise<string>){
+  const finish=opts.trace&&startTrace(...opts.trace,opts.source??'提示词');
+  let raw='';
+  try{
+    const result=await withWork(opts.signal,signal=>run({...opts,signal,validate:opts.validate?(value)=>{
+      raw=value;signal.throwIfAborted();opts.validate?.(value);
+    }:undefined}));
+    finish?.('完成',result);
+    return result;
+  }catch(error){
+    finish?.(error instanceof Error&&error.name==='AbortError'?'中止':raw?'格式校验失败':'请求失败',raw);
+    throw error;
+  }
+}
 export async function requestCompletion(
   channel: ApiChannel,
   messages: ChatMsg[],
   opts: RequestOptions = {},
 ): Promise<string> {
-  return requestCompletionAtUrl(channel, messages, normalizeUrl(channel.url), opts);
+  return trackedRequest(opts,o=>requestCompletionAtUrl(channel,messages,normalizeUrl(channel.url),o));
 }
 
 /**
@@ -358,8 +375,14 @@ export async function readSseContent(resp: Response, onContent?: (content: strin
   if (!reader) { const data = await resp.json().catch(() => null); const out = data ? extractContent(data) : ''; if (out) onContent?.(out); return out; }
   const decoder = new TextDecoder();
   let buffer = '', out = '', reasoning = '';
+  let fallback = '', sawEvent = false;
   const consume = (line: string) => {
-    if (!line.trim().startsWith('data:')) return;
+    if (!line.trim().startsWith('data:')) {
+      if (!sawEvent && (fallback || /^[\s\uFEFF]*\{/.test(line))) fallback += line + '\n';
+      return;
+    }
+    sawEvent = true;
+    fallback = '';
     const payload = line.trim().slice(5).trim();
     if (!payload || payload === '[DONE]') return;
     let json: any;
@@ -381,6 +404,17 @@ export async function readSseContent(resp: Response, onContent?: (content: strin
     buffer += decoder.decode(); if (buffer.trim()) consume(buffer);
   } catch (error) { await reader.cancel().catch(() => {}); throw error; }
   finally { reader.releaseLock(); }
+  if (!sawEvent && fallback) {
+    let json: unknown;
+    try { json = JSON.parse(fallback.trim()); } catch { return ''; }
+    if (json && typeof json === 'object' && 'error' in json && json.error) {
+      const error = json.error as {message?:string};
+      throw new ApiError(error.message || '副 API 返回错误');
+    }
+    const text = extractContent(json);
+    if (text) onContent?.(text);
+    return text;
+  }
   return out.trim() || reasoning.trim();
 }
 
@@ -440,6 +474,9 @@ export function mainApiAvailable(): boolean {
  * (如 Kemini 防截断脚本)仍可能改写它。生成 tag 尽量指派副 API 渠道,走 buildRequestBody 那条路。
  */
 export async function requestViaMainApi(messages: ChatMsg[], opts: RequestOptions = {}): Promise<string> {
+  return trackedRequest(opts,o=>runMainApi(messages,o));
+}
+async function runMainApi(messages:ChatMsg[],opts:RequestOptions):Promise<string>{
   const ctx = getContext();
   if (typeof ctx?.generateRaw !== 'function') {
     throw new ApiError('当前 ST 版本不支持 generateRaw,无法跟随主 API');

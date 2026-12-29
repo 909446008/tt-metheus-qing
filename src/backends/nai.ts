@@ -9,7 +9,7 @@ import type { ComfyImageResult } from '@/backends/comfyui';
 import {
   isAbortError,
   parseRetryAfter,
-  runNaiWithRetry,
+  naiServiceGate, runNaiWithRetry,
   type NaiRetryInfo,
 } from '@/backends/naiRateLimit';
 import { parseSize, pickSize, type Orientation } from '@/backends/size';
@@ -361,7 +361,7 @@ export function naiUndesiredContent(nai: NaiSettings): string {
   const custom=bound||nai.undesiredContent.trim();
   if(custom)return custom; // User recipes are never silently rewritten.
   const builtin=naiDefaultUndesired(nai.model);
-  if(!nai.comicMode||!isNai5(nai.model)||isNaiMedium(nai.model))return builtin;
+  if(!nai.comicMode||nai.firstPerson||!isNai5(nai.model)||isNaiMedium(nai.model))return builtin;
   const conflicts=new Set(['multiple views','multiple scenes','comic','screentone','halftone','dithering']);
   return builtin.split(',').map(v=>v.trim()).filter(v=>!conflicts.has(v.toLowerCase())).join(', ');
 }
@@ -812,7 +812,7 @@ export async function generateNaiImage(
         signal?.removeEventListener('abort', relayAbort);
       }
     },
-    { signal, onRetry: opts.onRetry },
+    { signal, onRetry: opts.onRetry, gate: naiServiceGate(nai.url) },
   );
 
   return {
@@ -883,7 +883,7 @@ export async function encodeVibeImage(
       }
       return uint8ToBase64(bytes);
     },
-    { signal, onRetry: opts.onRetry },
+    { signal, onRetry: opts.onRetry, gate: naiServiceGate(nai.url) },
   );
 }
 

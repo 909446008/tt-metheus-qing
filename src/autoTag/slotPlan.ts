@@ -34,7 +34,7 @@ function summarize(tags: string[], index: number, maxSummary: number): string {
  *
  * 纯函数、无宿主依赖:runner 在发请求前拼好传进 buildAutoTagMessages 的 taskNote。
  */
-export function buildSlotTaskNote(rawSource: string, seq: number, maxSummary = MAX_SUMMARY): string {
+export function buildSlotTaskNote(rawSource: string, seq: number, maxSummary = MAX_SUMMARY, historicalComic = false, firstPerson?: boolean): string {
   const tags = parseImageTags(rawSource ?? '');
   const occupied: string[] = [];
   for (let index = 0; index < tags.length; index += 1) {
@@ -55,14 +55,18 @@ export function buildSlotTaskNote(rawSource: string, seq: number, maxSummary = M
     'images 数组必须恰好返回 1 项。',
   ];
   const slot = tags[seq] === undefined ? undefined : parseImageTagContent(tags[seq]);
-  if (slot?.pending !== undefined || !current) {
+  if (historicalComic) lines.push('后文对原有衣物的补充描述可以用于还原当前画面，后续发生的换装、穿脱及状态变化不得提前应用。');
+  if (historicalComic || slot?.pending !== undefined || !current) {
     const match = [...rawSource.matchAll(new RegExp(IMAGE_TAG_FIND_REGEX))][seq];
     const before = match && stripImageTags(rawSource.slice(0, match.index)).trim();
     if (slot?.pending?.trim()) lines.push('', '原配图意图：', slot.pending.trim());
     if (before) lines.push('', '原位置前的正文末尾：', before.slice(-450));
   }
   if (current) {
-    lines.push('', '这一张当前的提示词（要重写的就是它，画面以它为准）：', current);
+    const heading = firstPerson === undefined ? '这一张当前的提示词（要重写的就是它，画面以它为准）：'
+      : firstPerson ? '保留原事件，按玩家第一视角重画一个瞬间。旧图有多格时取主格，忽略旧布局、边框和机位。旧提示词仅供还原事件：'
+      : '保留原事件，按当前漫画规范重新分镜，不沿用旧图的视角限制。旧提示词仅供还原事件：';
+    lines.push('', heading, current);
   }
   if (occupied.length) {
     lines.push('', '本楼其余画面（它们各自的提示词已经确定，不要把它们的画面抢过来，也不要改动它们）：', ...occupied);

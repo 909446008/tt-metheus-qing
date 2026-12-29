@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { comicReasoningKey, comicReasoningCapability, type ComicReasoning } from '@/api/comicReasoning';
-import { getTagGenChannel } from '@/state/settings';
+import { applyNaiPlan, getTagGenChannel, saveNaiPlan } from '@/state/settings';
 import {
   CHATU8_SETTINGS_KEY,
   detectChatu8Artists,
@@ -40,7 +40,8 @@ import {
 import NaiArtistManager from '@/pages/backend/panels/NaiArtistManager.vue';
 import NaiAccountBalance from '@/pages/backend/panels/NaiAccountBalance.vue';
 import ComicExtraRules from '@/pages/backend/panels/ComicExtraRules.vue';
-import { acquireNaiSlot } from '@/floor/genQueue';
+import { acquireNaiSlot, setNaiConcurrency } from '@/floor/genQueue';
+import { naiServiceGate } from '@/backends/naiRateLimit';
 import { makeJpegThumbnail } from '@/st/imageFile';
 import { deleteUserImage } from '@/st/images';
 import {
@@ -72,6 +73,7 @@ import {
   newNaiArtist,
   newNaiEndpoint,
   NAI_MODELS,
+  NAI_NATURAL_LANGUAGE_OPTION_AVAILABLE,
   NAI_OFFICIAL_URL,
   ORIENTATION_LOCKS,
   settings,
@@ -479,18 +481,13 @@ const comicReasoningOptions = computed(() => [
   ...(comicReasoningCaps.value.off ? [{value:'off',label:'关闭推理'}] : []),
 ]);
 const comicReasoning = computed({get:() => {
-  const key=comicReasoningKey(getTagGenChannel(),settings.nai.comicAnalysisMode==='simple'?'simple':'standard'); const value=settings.nai.comicReasoningByModel?.[key] ?? 'follow';
+  const key=comicReasoningKey(getTagGenChannel(),'standard'); const value=settings.nai.comicReasoningByModel?.[key] ?? 'follow';
   return comicReasoningOptions.value.some(o=>o.value===value)?value:'follow';
 },set:(value:string) => {
-  const key=comicReasoningKey(getTagGenChannel(),settings.nai.comicAnalysisMode==='simple'?'simple':'standard');if(key) settings.nai.comicReasoningByModel={...settings.nai.comicReasoningByModel,[key]:value as ComicReasoning};
+  const key=comicReasoningKey(getTagGenChannel(),'standard');if(key) settings.nai.comicReasoningByModel={...settings.nai.comicReasoningByModel,[key]:value as ComicReasoning};
 }});
 const comicStyleOptions = COMIC_PANEL_STYLES.map(s => ({ value: s.id, label: s.label }));
 const comicGutterOptions = COMIC_GUTTER_MODES.map(g => ({ value: g.id, label: g.label }));
-const comicAnalysisOptions = [{ value: 'standard', label: '标准模式' }, { value: 'simple', label: '简单模式' }, { value: 'fast', label: '极速模式' }];
-const comicAnalysisMode = computed({
-  get: () => settings.nai.comicAnalysisMode ?? 'standard',
-  set: (value: string) => { settings.nai.comicAnalysisMode = value === 'fast' ? 'fast' : value === 'simple' ? 'simple' : 'standard'; },
-});
 const comicStyle = computed({ get: () => settings.nai.comicPanelStyle ?? 'eromanga', set: (value: string) => { settings.nai.comicPanelStyle = value; } });
 const comicGutter = computed({ get: () => settings.nai.comicGutter ?? 'bleed', set: (value: string) => { settings.nai.comicGutter = value; } });
 const selectedComicStyle = computed(() => resolveComicPanelStyle(comicStyle.value));
@@ -523,9 +520,12 @@ async function makeThumbnail(dataUrl: string): Promise<string> {
  * 代价是出图在跑时点编码会先等出图完 —— 这是对的,按钮那边有 vibeEncoding 转圈提示。
  */
 async function encodeVibeGated(imageBase64: string): Promise<string> {
-  const release = await acquireNaiSlot();
+  const nai = effectiveNai();
+  const gate = naiServiceGate(nai.url);
+  setNaiConcurrency(nai.concurrency,gate);
+  const release = await acquireNaiSlot(undefined,gate);
   try {
-    return await encodeVibeImage(effectiveNai(), imageBase64, settings.nai.model);
+    return await encodeVibeImage(nai, imageBase64, nai.model);
   } finally {
     release();
   }
@@ -826,6 +826,12 @@ async function removeVibe(vibe: NaiVibe) {
   if (index >= 0) settings.nai.vibes.splice(index, 1);
   if (deleteError) toastr.warning(`索引已删除，但文件清理失败：${errorMessage(deleteError)}`, 'Vibe');
 }
+const planName = ref('');
+function useSavedPlan(index: string) {
+  if (index === '') return;
+  const plan = settings.nai.savedPlans?.[Number(index)];
+  if (plan) applyNaiPlan(settings.nai,plan);
+}
 </script>
 
 <template>
@@ -835,6 +841,20 @@ async function removeVibe(vibe: NaiVibe) {
     </p>
 
     <div class="bbi-sections">
+      <Collapsible title="出图方案" :open="false">
+        <p class="bbi-field-hint">保存并切换模型、画幅、提示词、采样、画师串和 Vibe。接入账号及漫画分析设置保留当前值。</p>
+        <select class="bbi-input" aria-label="套用出图方案" @change="useSavedPlan(($event.target as HTMLSelectElement).value); ($event.target as HTMLSelectElement).value = ''">
+          <option value="">套用出图方案</option>
+          <option v-for="(plan,i) in settings.nai.savedPlans" :key="plan.name" :value="i">{{ plan.name }}</option>
+        </select>
+        <label class="bbi-select-row">
+          <span class="bbi-field-label">方案名称</span>
+          <input v-model="planName" class="bbi-input" maxlength="64" placeholder="例如：横版插画" />
+        </label>
+        <button type="button" class="bbi-btn" :disabled="!planName.trim()" @click="saveNaiPlan(settings.nai,planName)">保存当前设置</button>
+        <button v-if="settings.nai.savedPlans?.some(plan => plan.name === planName.trim())" type="button" class="bbi-btn"
+          @click="settings.nai.savedPlans = settings.nai.savedPlans?.filter(plan => plan.name !== planName.trim())">删除同名方案</button>
+      </Collapsible>
       <Collapsible title="配置" :open="false">
         <!-- 接入点库:公益站换着用的人不止一个出口,但换站只换地址+密钥,
              模型/采样器/尺寸等出图参数一概留在下面,渠道级共用,切站不用重配 -->
@@ -1147,13 +1167,15 @@ async function removeVibe(vibe: NaiVibe) {
           />
         </div>
 
-        <label class="bbi-switch-row">
-          <span class="bbi-field-label">插图提示词附加英文描述</span>
-          <input v-model="settings.nai.naturalLanguage" type="checkbox" class="bbi-checkbox" />
-        </label>
-        <p class="bbi-field-hint">
-          普通插图会在关键词之外给画面和人物补一小段英文描述，方便表达姿势、环境和互动。遇到提示词上限时建议关掉，漫画页使用自己的分镜格式。
-        </p>
+        <template v-if="NAI_NATURAL_LANGUAGE_OPTION_AVAILABLE">
+          <label class="bbi-switch-row">
+            <span class="bbi-field-label">插图提示词附加英文描述</span>
+            <input v-model="settings.nai.naturalLanguage" type="checkbox" class="bbi-checkbox" />
+          </label>
+          <p class="bbi-field-hint">
+            普通插图会在关键词之外给画面和人物补一小段英文描述，方便表达姿势、环境和互动。
+          </p>
+        </template>
 
         <div class="be-row">
           <div class="bbi-field">
@@ -1294,7 +1316,7 @@ async function removeVibe(vibe: NaiVibe) {
         </template>
 
         <label class="bbi-switch-row">
-          <span class="bbi-field-label">漫画页模式（仅 V5）</span>
+          <span class="bbi-field-label">漫画与第一视角（仅 V5）</span>
           <input
             v-model="settings.nai.comicMode"
             type="checkbox"
@@ -1302,35 +1324,24 @@ async function removeVibe(vibe: NaiVibe) {
             :disabled="!isNai5(settings.nai.model)"
           />
         </label>
-        <p class="bbi-field-hint">开启后，每张图是一页分格漫画。插件分开传入页面布局和各格人物，用动作与表情表现剧情，画面不加对白。关闭时按普通插图生成。</p>
+        <p class="bbi-field-hint">开启后可在顶栏切换漫画和第一视角单图。重新生成提示词使用当前模式，直接重画沿用原提示词。关闭后使用普通插图。</p>
 
-        <div v-if="showComicSettings" class="bbi-num-row">
-          <span class="bbi-field-label">漫画分析模式</span>
-          <BbiSelect v-model="comicAnalysisMode" :options="comicAnalysisOptions" aria-label="漫画分析模式" />
-        </div>
-        <p v-if="showComicSettings" class="bbi-field-hint" aria-live="polite">
-          {{ comicAnalysisMode === 'fast'
-            ? '极速沿用标准的分镜规则，优先使用本段正文和造型档案；近期正文按下方楼数携带。世界书仅补充未建档人物的相关外貌资料。'
-            : comicAnalysisMode === 'simple'
-              ? '简单适合日常配图。保留对场景和人物的参考，缩短分析指令，由 AI 直接写提示词。'
-              : '标准适合复杂剧情，使用完整分镜规则和近期上下文，通常需要更多分析时间和 token。' }}
-          模式切换从下一轮生效。
-        </p>
+        <p v-if="showComicSettings" class="bbi-field-hint">两种模式均使用极速分析。已建档角色沿用造型，未建档角色才参考相关世界书。</p>
         <label class="bbi-num-row">
           <span class="bbi-field-label">携带最近 AI 楼数</span>
           <input v-model.number="settings.autoTag.contextMessages" class="bbi-input bbi-num" type="number" :disabled="settings.autoTag.promptSource === 'message'" min="0" step="1"
             @change="settings.autoTag.contextMessages = Math.max(0, Math.floor(Number(settings.autoTag.contextMessages) || 0))" />
         </label>
-        <p class="bbi-field-hint">当前回复计入楼数：1 只带本楼，2 再带上一条 AI 回复及其间用户消息。0 关闭最近回复参考。极速模式仍会携带当前造型。</p>
+        <p class="bbi-field-hint">1 表示本楼，首次记录穿搭时可额外参考上一条 AI 正文。2 会带上前一条 AI 回复和其间的用户消息。0 不额外读取历史楼层。当前造型仍会使用。</p>
         <div v-if="showComicSettings" class="bbi-num-row">
-          <span class="bbi-field-label">{{ comicAnalysisMode === 'simple' ? '简单模式推理方式' : '标准与极速的推理方式' }}</span>
+          <span class="bbi-field-label">漫画推理方式</span>
           <BbiSelect v-model="comicReasoning" :options="comicReasoningOptions" aria-label="当前漫画模式推理方式" />
         </div>
         <p v-if="showComicSettings" class="bbi-field-hint" aria-live="polite">
-          {{ comicReasoningCaps.label }}。标准和极速共用这项设置。关闭推理可能加快分析，也可能漏掉复杂情节。
+          {{ comicReasoningCaps.label }}。关闭推理可能加快分析，也可能漏掉复杂情节。
         </p>
 
-        <div v-if="showComicSettings" class="bbi-num-row">
+        <div v-if="showComicSettings && !settings.nai.firstPerson" class="bbi-num-row">
           <span class="bbi-field-label">附加分镜风格</span>
           <BbiSelect
             v-model="comicStyle"
@@ -1338,14 +1349,14 @@ async function removeVibe(vibe: NaiVibe) {
             aria-label="附加分镜风格"
           />
         </div>
-        <p v-if="showComicSettings" class="bbi-field-hint" aria-live="polite">
+        <p v-if="showComicSettings && !settings.nai.firstPerson" class="bbi-field-hint" aria-live="polite">
           {{ selectedComicStyle.description }}
         </p>
-        <p v-if="showComicSettings" class="bbi-field-hint">
+        <p v-if="showComicSettings && !settings.nai.firstPerson" class="bbi-field-hint">
           分镜风格决定画格怎么排、重点放在哪。「仅通用规则」让模型按事件安排。已有图片需先重写提示词再重画，才会用新风格。
         </p>
 
-        <div v-if="showComicSettings" class="bbi-num-row">
+        <div v-if="showComicSettings && !settings.nai.firstPerson" class="bbi-num-row">
           <span class="bbi-field-label">留白方案</span>
           <BbiSelect
             v-model="comicGutter"
@@ -1353,11 +1364,11 @@ async function removeVibe(vibe: NaiVibe) {
             aria-label="留白方案"
           />
         </div>
-        <p v-if="showComicSettings" class="bbi-field-hint" aria-live="polite">
+        <p v-if="showComicSettings && !settings.nai.firstPerson" class="bbi-field-hint" aria-live="polite">
           留白决定画格之间和页面边缘如何分隔。{{ selectedComicGutter.description }}
         </p>
 
-        <label v-if="showComicSettings && comicAnalysisMode !== 'simple'" class="bbi-switch-row">
+        <label v-if="showComicSettings" class="bbi-switch-row">
           <span class="bbi-field-label">减弱同人角色带入的原作画风</span>
           <input
             v-model="settings.nai.comicAntiPossession"
@@ -1366,9 +1377,29 @@ async function removeVibe(vibe: NaiVibe) {
           />
         </label>
 
-        <p v-if="showComicSettings && comicAnalysisMode !== 'simple'" class="bbi-field-hint">同人角色有时会把原作画风带到整页。开启后会尝试排除对应人物的原作画风，保留身份和外貌。</p>
+        <p v-if="showComicSettings" class="bbi-field-hint">同人角色有时会把原作画风带到整页。开启后会尝试排除对应人物的原作画风，保留身份和外貌。</p>
 
+        <div v-if="showComicSettings">
+          <label class="bbi-field-label" for="bbi-wardrobe-mode">漫画穿搭档案维护方式</label>
+          <select id="bbi-wardrobe-mode" class="bbi-input" v-model="settings.autoTag.wardrobeMode">
+            <option value="floor">按楼维护（推荐）</option>
+            <option value="classic">即时维护（经典）</option>
+          </select>
+          <p class="bbi-field-hint">{{ settings.autoTag.wardrobeMode === 'classic' ? '随每批配图更新穿搭，插件核对正文并按档案拼接衣物。' : '副 AI 直接描写画面穿搭，正文结束后单独分析一次整楼，统一更新档案。' }}共用当前档案，下次生成正文时生效。</p>
+        </div>
         <ComicExtraRules v-if="showComicSettings" />
+        <div>
+          <label class="bbi-field-label" for="bbi-scene-rules">配图位置附加规则（主 AI）</label>
+          <BbiTextarea
+            id="bbi-scene-rules"
+            :model-value="settings.autoTag.sceneSelectionRules ?? ''"
+            @update:model-value="settings.autoTag.sceneSelectionRules = $event"
+            :rows="3"
+            :max-rows="10"
+            placeholder="例如：优先画人物互动，只选女主角在场的片段。"
+          />
+          <p class="bbi-field-hint">决定在哪些段落插图，文末补图也会参考。留空由 AI 选择。所有生图方案共用这一项。</p>
+        </div>
 
         <div class="bbi-num-row">
           <span class="bbi-field-label">同时出图数</span>

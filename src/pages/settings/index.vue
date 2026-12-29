@@ -5,6 +5,7 @@ import { DEFAULT_MOSS_SPEC, DEFAULT_MOSS_THINKING } from '@/backends/mossPrompt'
 import Collapsible from '@/components/Collapsible.vue';
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import Icon from '@/components/Icon.vue';
+import DiagnosticExport from '@/components/DiagnosticExport.vue';
 import ModalMask from '@/components/ModalMask.vue';
 import { fetchModels, testChannel } from '@/api/client';
 import { currentVertexSettings, vertexModelList } from '@/api/vertex';
@@ -534,6 +535,7 @@ function closeModelMenuSoon() {
 }
 
 const updateConfirmOpen = ref(false);
+const diagnosis=ref(false);
 const releaseNotesOpen = ref(false);
 onMounted(() => void checkForUpdate(true));
 
@@ -568,6 +570,7 @@ async function confirmUpdate() {
         >
           v{{ updateState.current || '—' }}
         </button>
+        <button class="bbi-btn bbi-btn-sm" type="button" @click="diagnosis=true">诊断</button>
         <button class="bbi-btn bbi-btn-sm" type="button" @click="releaseNotesOpen = true">更新说明</button>
         <button
           v-if="updateState.available"
@@ -643,6 +646,11 @@ async function confirmUpdate() {
           手机等窄屏本来就由宽度限住,基本不受影响。「铺满楼层宽度」即旧版效果。
         </p>
 
+        <label class="bbi-switch-row">
+          <span class="bbi-field-label">楼层图片沉浸显示</span>
+          <input v-model="settings.ui.immersiveImages" type="checkbox" class="bbi-checkbox" />
+        </label>
+        <p class="bbi-field-hint">隐藏已有图片的菜单和翻页按钮。点一次图片显示按钮，再点打开大图。</p>
         <label class="bbi-switch-row">
           <span class="bbi-field-label">移动端点当前页导航关窗</span>
           <input v-model="ui.navTapClose" type="checkbox" class="bbi-checkbox" />
@@ -760,7 +768,7 @@ async function confirmUpdate() {
           <span class="bbi-field-label">流式出图</span>
           <input v-model="settings.autoTag.streamGen" type="checkbox" class="bbi-checkbox" :disabled="settings.autoTag.promptSource === 'message'" />
         </label>
-        <p class="bbi-field-hint">正文边写，插件边按配图标记分析提示词。打开「自动生成图片」后也会提前出图。关闭流式，或正文没有配图标记时，插件等正文结束再选图。</p>
+        <p class="bbi-field-hint">正文边写，插件边按配图标记分析提示词。打开「自动生成图片」后也会提前出图。关闭流式后，插件等正文结束再选图。流式期间漏标时，是否补图由下方「文末补图」决定。</p>
         <p class="bbi-field-hint">若出现滑动或回到前台才开始配图，可在发生后点击
           <button class="bbi-btn bbi-btn-sm" type="button" @click="copyText(streamDiagnosticReport(), '已复制流式诊断')">复制流式诊断</button>。
           仅记录本次打开页面后的处理时间和状态，不包含正文或密钥。
@@ -831,8 +839,12 @@ async function confirmUpdate() {
             @change="normalizeAutoTagNumbers('maxImages')"
           />
         </label>
-        <p class="bbi-field-hint">控制每条 AI 回复的插图张数。最少设为 0 时允许不出图。流式出图正文结束后只补足下限。</p>
-
+        <p class="bbi-field-hint">控制每条 AI 回复的插图张数。最少设为 0 时允许不出图。</p>
+        <label class="bbi-switch-row">
+          <span class="bbi-field-label">文末补图</span>
+          <input type="checkbox" class="bbi-checkbox" v-model="settings.autoTag.supplementImages" />
+        </label>
+        <p class="bbi-field-hint">仅影响流式出图。标记不足时，正文结束后调用副 AI 补足最低张数。关闭后只画已标记的位置，整楼没有标记也不自动补图。</p>
         <label class="bbi-num-row">
           <span class="bbi-field-label">提示词分析重试次数</span>
           <input
@@ -1288,6 +1300,7 @@ async function confirmUpdate() {
       </div>
     </ModalMask>
 
+    <DiagnosticExport v-if="diagnosis" @close="diagnosis=false" />
     <ModalMask :open="releaseNotesOpen" @close="releaseNotesOpen = false">
       <div class="bbi-modal bbi-release-notes" role="dialog" aria-modal="true" aria-label="更新说明">
         <header class="bbi-modal-head">

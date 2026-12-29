@@ -356,7 +356,7 @@ export function openPromptEditor(options: PromptEditorOptions): void {
           dirty = value;
         },
         onRewrite: rewrite,
-        onCancelRewrite: () => cancelFloorTags(options.at.messageId),
+        onCancelRewrite: () => cancelFloorTags(options.at.messageId, options.at.seq),
         onApply: (value: ImageTagContent, regenerate: boolean) => {
           if (busy || closing) return;
           busy = true;

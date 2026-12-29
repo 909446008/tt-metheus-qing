@@ -34,7 +34,7 @@ function onTabKey(event: KeyboardEvent): void {
 
 <template>
   <div class="comic-extra-rules">
-    <div class="bbi-field-label">漫画模式附加规则</div>
+    <div class="bbi-field-label">漫画生图附加规则（副 AI）</div>
     <div class="comic-rule-tabs" role="tablist" aria-label="漫画附加规则方案">
       <button
         v-for="(_, index) in tabs"

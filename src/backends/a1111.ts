@@ -54,6 +54,8 @@ export interface A1111Settings {
   negativePrompt: string;
   /** Metheus has no negative-conditioning channel; opt in to appending `avoid:` text. */
   metheusAppendNegative: boolean;
+  /** Metheus-Qing hex.18+: request JPEG in direct /generate SSE (~1/10 payload size, faster over FRP/WAN). */
+  metheusPreferJpeg: boolean;
   /**
    * LoRA 清单,每行 `文件名@权重`(如 `dmd2_sdxl_4step_lora.safetensors@1.0`)。
    *
@@ -140,6 +142,7 @@ export function a1111Defaults(): A1111Settings {
     qualityTags: '',
     negativePrompt: 'lowres, bad anatomy, worst quality, low quality',
     metheusAppendNegative: false,
+    metheusPreferJpeg: true,
     loraSpec: '',
     metheusLoraSpec: '',
     loraNames: [...A1111_KNOWN_LORAS],
@@ -196,6 +199,9 @@ export function normalizeA1111(raw: unknown, d: A1111Settings): A1111Settings {
     metheusAppendNegative: typeof r.metheusAppendNegative === 'boolean'
       ? r.metheusAppendNegative
       : d.metheusAppendNegative,
+    metheusPreferJpeg: typeof r.metheusPreferJpeg === 'boolean'
+      ? r.metheusPreferJpeg
+      : d.metheusPreferJpeg,
     portraitSize: text(r.portraitSize, d.portraitSize) || d.portraitSize,
     landscapeSize: text(r.landscapeSize, d.landscapeSize) || d.landscapeSize,
   };
@@ -766,6 +772,59 @@ export function assertPngBase64(base64: string, label: string): { width: number;
   return { width, height };
 }
 
+/**
+ * JPEG 容器完整性校验(不解码像素):要求以 SOI(FF D8 FF)开头、EOI(FF D9)结尾，
+ * 并尽量从 SOF 帧头读取真实宽高。
+ */
+export function assertJpegBase64(
+  base64: string,
+  label: string,
+  fallbackWidth = 0,
+  fallbackHeight = 0,
+): { width: number; height: number } {
+  if (!base64 || typeof base64 !== 'string') throw new Error(`${label}:服务端没有返回图片数据`);
+  const stripped = base64.replace(/^data:image\/[a-z+.-]+;base64,/i, '');
+  const raw = atob(stripped);
+  if (raw.length < 16) throw new Error(`${label}:返回的 JPEG 数据过短,可能被截断`);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) {
+    throw new Error(`${label}:返回的不是合法 JPEG 图片`);
+  }
+  if (bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) {
+    throw new Error(`${label}:JPEG 数据被截断(缺少 EOI 结束标记)`);
+  }
+  let width = fallbackWidth;
+  let height = fallbackHeight;
+  let pos = 2;
+  while (pos + 4 <= bytes.length) {
+    if (bytes[pos] !== 0xff) break;
+    while (pos < bytes.length && bytes[pos] === 0xff) pos++;
+    if (pos >= bytes.length) break;
+    const marker = bytes[pos++];
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+    if (pos + 2 > bytes.length) break;
+    const segLen = (bytes[pos] << 8) | bytes[pos + 1];
+    if (segLen < 2 || pos + segLen > bytes.length) break;
+    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7)
+      || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+      if (segLen >= 7) {
+        const h = (bytes[pos + 3] << 8) | bytes[pos + 4];
+        const w = (bytes[pos + 5] << 8) | bytes[pos + 6];
+        if (w > 0 && h > 0) {
+          width = w;
+          height = h;
+          break;
+        }
+      }
+    }
+    pos += segLen;
+  }
+  if (!(width > 0 && height > 0)) throw new Error(`${label}:无法确定 JPEG 图片尺寸`);
+  return { width, height };
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
   const chunk = 0x8000;
@@ -1039,7 +1098,7 @@ async function sendA1111Once(
       ? {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(conn.metheusPreferJpeg ? { ...payload, format: 'jpeg' } : payload),
           signal,
         }
       : {
@@ -1064,6 +1123,7 @@ async function sendA1111Once(
     signal?.removeEventListener('abort', onAbort);
   }
   let base64 = '';
+  let outputFormat: 'png' | 'jpg' = 'png';
   let actualSeed: number | null = null;
   let imageDimensions: { width: number; height: number };
   if (isMetheusNative) {
@@ -1072,15 +1132,25 @@ async function sendA1111Once(
     const width = typeof event.width === 'number' ? Math.trunc(event.width) : 0;
     const height = typeof event.height === 'number' ? Math.trunc(event.height) : 0;
     const rawImage = event.image.replace(/^data:image\/[a-z+.-]+;base64,/i, '');
+    const isJpeg = event.img === 'jpeg'
+      || event.img === 'jpg'
+      || event.format === 'jpeg'
+      || event.format === 'jpg'
+      || rawImage.startsWith('/9j/');
     const isExplicitRgb = event.format === 'rgb' || event.format === 'raw';
-    const isImplicitRgb = !event.format && !event.img && !rawImage.startsWith('iVBORw0KGgo') && width > 0 && height > 0;
-    if (isExplicitRgb || isImplicitRgb) {
+    const isImplicitRgb = !isJpeg && !event.format && !event.img && !rawImage.startsWith('iVBORw0KGgo') && width > 0 && height > 0;
+    actualSeed = typeof event.seed === 'number' && Number.isFinite(event.seed) ? event.seed : null;
+    if (isJpeg) {
+      base64 = rawImage;
+      outputFormat = 'jpg';
+      imageDimensions = assertJpegBase64(base64, 'Metheus 出图', width, height);
+    } else if (isExplicitRgb || isImplicitRgb) {
       base64 = rgbBase64ToPngBase64(rawImage, width, height, 'Metheus 出图');
+      imageDimensions = assertPngBase64(base64, 'Metheus 出图');
     } else {
       base64 = rawImage;
+      imageDimensions = assertPngBase64(base64, 'Metheus 出图');
     }
-    actualSeed = typeof event.seed === 'number' && Number.isFinite(event.seed) ? event.seed : null;
-    imageDimensions = assertPngBase64(base64, 'Metheus 出图');
   } else {
     let data: { images?: unknown; info?: unknown };
     try {
@@ -1096,11 +1166,13 @@ async function sendA1111Once(
 
   const size = a1111Size(conn, input.size);
   actualSeed ??= input.seed;
+  const mime = outputFormat === 'jpg' ? 'image/jpeg' : 'image/png';
+  const ext = outputFormat === 'jpg' ? 'jpg' : 'png';
   return {
     result: {
-      url: `data:image/png;base64,${base64}`,
-      filename: `${isMetheus ? 'metheus' : 'a1111'}-${Date.now()}.png`,
-      format: 'png',
+      url: `data:${mime};base64,${base64}`,
+      filename: `${isMetheus ? 'metheus' : 'a1111'}-${Date.now()}.${ext}`,
+      format: outputFormat,
       // data URL 不需要释放
       revoke() {},
     },

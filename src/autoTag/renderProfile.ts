@@ -5,11 +5,13 @@ export interface RenderProfile {
   mode: 'illustration' | 'comic-v1' | 'comic-v2';
   /** Legacy saved marker field. Comic rendering now always omits lettering. */
   text: boolean;
+  firstPerson?: true;
 }
 
 export function captureRenderProfile(nai: NaiSettings, backend: BackendId = 'nai'): RenderProfile {
   return {
     mode: backend === 'nai' && nai.comicMode && nai.model.includes('nai-diffusion-5') ? 'comic-v2' : 'illustration',
+    ...(backend === 'nai' && nai.comicMode && nai.model.includes('nai-diffusion-5') && nai.firstPerson ? { firstPerson: true as const } : {}),
     text: false,
   };
 }
@@ -18,7 +20,7 @@ export function parseRenderProfile(value: unknown): RenderProfile | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const o = value as Record<string, unknown>;
   if (!['illustration', 'comic-v1', 'comic-v2'].includes(String(o.mode))) return undefined;
-  return { mode: o.mode as RenderProfile['mode'], text: o.text !== false };
+  return { mode: o.mode as RenderProfile['mode'], text: o.text !== false, ...(o.mode === 'comic-v2' && o.firstPerson === true ? { firstPerson: true as const } : {}) };
 }
 
 export function inferRenderProfile(tag: string): RenderProfile {
@@ -30,5 +32,5 @@ export function inferRenderProfile(tag: string): RenderProfile {
 }
 
 export function applyRenderProfile(nai: NaiSettings, profile: RenderProfile): NaiSettings {
-  return { ...nai, comicMode: profile.mode !== 'illustration' };
+  return { ...nai, comicMode: profile.mode !== 'illustration', firstPerson: !!profile.firstPerson };
 }

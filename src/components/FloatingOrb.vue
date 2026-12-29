@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import StopWork from "@/components/StopWork.vue";
 import Icon from '@/components/Icon.vue';
 import { openPanel, ui } from '@/state/ui';
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
@@ -173,6 +174,12 @@ onMounted(() => {
   window.addEventListener('resize', onResize);
 });
 onUnmounted(() => window.removeEventListener('resize', onResize));
+const stopPosition=computed(()=>({
+  position:'fixed' as const,zIndex:2147483646,
+  top:Math.max(2,pos.y+orbH.value+42>window.innerHeight ? pos.y-40 : pos.y+orbH.value+4)+'px',
+  left:pos.dock==='right'?'auto':pos.dock==='left'?'4px':Math.max(2,Math.min(window.innerWidth-38,pos.x+orbW.value/2-18))+'px',
+  right:pos.dock==='right'?'4px':'auto'
+}))
 </script>
 
 <template>
@@ -196,6 +203,7 @@ onUnmounted(() => window.removeEventListener('resize', onResize));
     <img v-if="orbImage" :src="orbImage" class="bbi-orb-img" alt="" draggable="false" />
     <Icon v-else name="palette" class="bbi-orb-icon" />
   </div>
+  <StopWork :style="stopPosition" />
 </template>
 
 <style scoped>

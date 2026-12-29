@@ -1,4 +1,5 @@
 import { h, render, watch, type VNode } from 'vue';
+import { naiServiceGate } from '@/backends/naiRateLimit';
 
 import Card from '@/floor/Card.vue';
 import { clearAutoGenerateFlags } from '@/floor/autoGenerate';
@@ -12,7 +13,7 @@ import { checkSlotHealth, floorIdOf } from '@/floor/slotHealth';
 import { historyEntries, latestStaleEntry, promptHash, readStore } from '@/floor/storage';
 import { getContext, type STContext } from '@/st/context';
 import { BBI_SLOT_SELECTOR, parseImageTagContent, parseImageTags } from '@/st/imageTagRegex';
-import { settings } from '@/state/settings';
+import { activeNaiEndpoint, settings } from '@/state/settings';
 
 /**
  * 楼层水合框架（DESIGN-FLOOR-UI.md §5.2 / §6）。
@@ -397,8 +398,8 @@ export function bindFloorHydration(): boolean {
   );
   // NAI 并发上限 → 闸门(ComfyUI 不限并发,靠服务端队列)
   watch(
-    () => settings.nai.concurrency,
-    value => setNaiConcurrency(value),
+    () => [settings.nai.concurrency,naiServiceGate(activeNaiEndpoint().url)] as const,
+    ([value,gate]) => setNaiConcurrency(value,gate),
     { immediate: true },
   );
   return true;

@@ -28,7 +28,7 @@ export function buildSimpleComicPrompt(options: SimpleComicOptions): string {
     ? '只处理本批给定的配图标记，每个M标记恰好一页；不同标记互不合并，不遗漏、不重复。图片position照抄所属M编号，插件负责插入位置。正文P编号只用于角色变化时序；同一标记段发生造型变化且画面早于段末状态时，额外用statePosition指定该段内的P编号，其余省略。'
     : `从目标正文选择${min}～${max}个值得绘制的可见事件，每个事件一页，按剧情先后返回。${min === 0 ? '没有可画事件可以返回空数组。' : `必须满足下限${min}页。`}达到下限后不为接近上限凑数。图片position填目标正文已有的P编号，放在该画面事实成立的段落之后。`;
   const format = `【V2输出】图片tag是一行英文Base，依次写分级、去重人数、comic、N panels、各格位置和大致大小及景别/核心事件、留白、简明环境光、high complexity。站位、共同动作归Base；外貌、表情、衣着及颜色只归本人，Base的动作描述也省略衣着。
-characters中每格每人一条，按格顺序、格内从左到右排列。同人跨格分别写，name照抄原名；tag写girl/boy、本人的可靠fandom、可见必要外貌、核心动作/表情和与本格一致的景别。panel填与Base相同的位置短句；衣着按共同规则填写，cosplay来源单列cosplay字段。negative仅在明确时写对方易串的衣着或发型，省略瞳色；空镜不虚构人物。tag不用旧标记包装。`;
+characters中每格每人一条，按格顺序、格内从左到右排列。同人跨格分别写，name照抄原名；tag写girl/boy、本人可靠的fandom、必要外貌、个人动作和表情。panel填与Base相同的位置短句；衣着按共同规则填写，cosplay来源单列cosplay字段。negative仅在明确时写对方易串的衣着或发型，省略瞳色；空镜不虚构人物。tag不用旧标记包装。`;
   const nativeRule = (rule: string) => rule.replaceAll('@page', 'Base').replaceAll('@panel', 'Base中的画格句').replaceAll('@character', 'characters人物条目').replaceAll('<image>', '最终提示词');
   const lines = [
     '【漫画分析·简单模式】',
@@ -38,7 +38,7 @@ characters中每格每人一条，按格顺序、格内从左到右排列。同�
     COMIC_VISUAL_RULES,
     format,
     `【角色与状态】正式角色只按库中同名条目判断已建档，直接复用；缺档用changes的field:"new"，无名路人不建档。原创新档至少sex/hair/eyes；同人有可靠fandom和sex即可，未确认外貌留空。用户/锁定资料不覆盖，自动同人档案不强制逐项抄写。临时衣着不进固定档案。永久变化用field/value和生效P位置，不能提前；field限sex/hair/eyes/skin/body/extra/outfit/fandom。新建position填首次出现P位置，仅作记录；无新增永久变化填changes:[]。${profileNl?'每条field:"new"还必须附nl，只含简短固定外貌，不含临时状态。':''}`,
-    `【字段】images有position、tag、characters、nl、negative、size及条件字段interactions/visualState；人物有name、tag、nl及上述panel/wardrobe/outfitView/wardrobePatch/wear/cosplay/可选negative。cosplay包含character/work及已明确的costume；不能从字段列表漏掉来源。图片及人物nl、图片negative填空串；size填${lockedSize ?? 'portrait'}。changes新建用name、field:"new"、fields、position、reason；更新用name、field、value、position、reason。`,
+    `【字段】images有position、tag、characters、nl、negative、size及条件字段interactions/visualState；人物有name、tag、nl及上述panel/wardrobe/outfitView/wardrobeEdits/wear/cosplay/可选negative。段末变化写visualState.changes.人名下的wardrobeEdits和wear。cosplay包含character/work及已明确的costume；不能从字段列表漏掉来源。图片及人物nl、图片negative填空串；size填${lockedSize ?? 'portrait'}。changes记录建档和外貌字段，当前衣物只走穿搭规则。`,
     `【所选分镜】${nativeRule(style.rule) || '仅用共同分镜，按事件自然分配主次。'}`,
     `【所选留白】${nativeRule(gutter.rule)}`,
     `【色彩】full color，保留本镜头已确认的发色、瞳色与服装主色，包含正文明确的临时变化。`,
@@ -54,9 +54,10 @@ function exampleImage(nai: NaiSettings, lockedSize: Orientation | null, fixed: b
   const views = Array.from({ length: panels }, (_,i) => ({
     layout: comicPanelLocation(i,panels,nai.comicPanelStyle??'universal'),
     shot: 'medium shot',
-    action: i === 0 ? 'smiling' : 'walking along the station platform',
+    action: i === 0 ? 'welcoming a guest at the station' : 'walking along the station platform',
+    pose: i === 0 ? 'smiling, raising a hand in greeting' : 'carrying a bag by her side',
   }));
-  const person = (i: number) => `girl, long black hair, blue eyes, ${views[i].action}, ${views[i].shot}`;
+  const person = (i: number) => `girl, long black hair, blue eyes, ${views[i].pose}`;
   const tag = `SFW, 1girl, comic, ${panels} panels, ${views.map(v=>`${v.layout} ${v.shot}, ${v.action}`).join(', ')}, full color, afternoon light, high complexity`;
   return { changes: [], images: [{ position: fixed ? 'M1' : 'P2', tag, characters: views.map((v,i)=>({name:'小雪',tag:person(i),panel:v.layout,...(i?{}:{wardrobe:'blue hooded wool coat with toggle fasteners'}),nl:''})), nl:'', negative:'', size:lockedSize ?? 'portrait' }] };
 }

@@ -1,6 +1,6 @@
-import { mergeVisualChanges, type VisualChanges, type VisualState } from './visualArchive';
+import { mergeVisualChanges, type TimedVisualChange, type VisualChanges, type VisualState } from './visualArchive';
 
-interface RecordState { ordinal: number; text: string; marker: string; state?: VisualState }
+interface RecordState { ordinal: number; text: string; marker: string; state?: VisualState; wardrobePoints?: TimedVisualChange[]; endLine?: number }
 /** Session-only, source ordered. Later completion never supplies earlier requests with future facts. */
 export class ComicContinuityLedger {
   private records = new Map<number, RecordState>();
@@ -31,10 +31,13 @@ export class ComicContinuityLedger {
         facts.push(record.state.facts);
       }
     }
+    const updates = contiguous.flatMap(record => [...(record.wardrobePoints ?? []),
+      { sourceLine:record.endLine ?? record.ordinal, order:-1, changes:record.state?.changes }]);
+    updates.sort((a,b)=>a.sourceLine-b.sourceLine||a.order-b.order);
     return {
       prefix: coveredEnd ? prefix.slice(coveredEnd).trimStart() : prefix,
       facts: facts.length ? facts.join('；') : undefined,
-      changes: mergeVisualChanges(initialChanges,...contiguous.map(record => record.state?.changes)),
+      changes: mergeVisualChanges(initialChanges,...updates.map(update => update.changes)),
     };
   }
 }

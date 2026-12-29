@@ -247,7 +247,10 @@ export interface NaiEndpoint {
 }
 
 /** NAI 连接与出图参数。接入点(地址+密钥)可存多条,见 endpoints。 */
+export const NAI_NATURAL_LANGUAGE_OPTION_AVAILABLE = false;
+
 export interface NaiSettings extends BackendConn {
+  savedPlans?: NaiSavedPlan[];
   /**
    * 接入点列表。**不变式:恒非空,且必含内置官方那条**(normalize 缺则补回列表首位)。
    * 官方条不可删,故 UI 不必处理「删空了怎么办」——与 ComfyUI 工作流库的恒非空同构,
@@ -294,6 +297,7 @@ export interface NaiSettings extends BackendConn {
    * NAI V5 漫画页模式。每张图是一页，页面布局与逐格人物走原生的独立提示词。
    */
   comicMode?: boolean;
+  firstPerson?: boolean;
   /** fast 沿用 standard 分镜，只减少世界书和较早正文等输入。 */
   comicAnalysisMode?: 'standard' | 'simple' | 'fast';
   /** Connection/model/mode scoped reasoning overrides. Standard and fast share the standard entry. */
@@ -389,6 +393,7 @@ export interface UiPrefs {
    * 与出图分辨率、横竖方向无关,生成的文件一字节不变。
    */
   imageDisplaySize: ImageDisplaySize;
+  immersiveImages: boolean;
 }
 
 /** 楼层图片显示大小。 */
@@ -524,6 +529,9 @@ export interface AutoTagSettings {
    * 终局对账写入 tag 并认领图片。关闭 = 完整回退现有「正文结束→全量分析」路径。
    */
   streamGen?: boolean;
+  supplementImages?: boolean;
+  wardrobeMode?: 'floor' | 'classic';
+  sceneSelectionRules?: string;
   /** Start each validated comic page during a batch response. Fast always does this. */
   streamProgressivePages?: boolean;
   /** 流式出图的浮层预览(默认关)。开启后流式期间在屏幕角落浮层显示已生成的缩略图。 */
@@ -1080,7 +1088,7 @@ export const COMIC_PANEL_STYLES: ReadonlyArray<{ id: string; label: string; desc
     id: 'eromanga',
     label: '本子肉感(默认)',
     description: '大主格展示核心互动，边角嵌入局部或神态特写，斜切边框贴合人物动势；重点是大画面与细节切入的对照。',
-    rule: '本子肉感分镜:每页必设一处核心主画格,完整呈现互动全貌与肢体纠缠;在大格边角紧贴嵌入极近特写切入小格(close-up, cut-in),收束视觉焦点至神态与接触点;画格边框顺应卧躺或交缠的身体线条作动态斜切(The panel border follows the curve of the body.)。画格大小与形状写成英文完整句,例如 The main panel fills most of the page.',
+    rule: '本子肉感分镜:每页必设一处核心主画格,完整呈现互动全貌与肢体纠缠;在大格边角紧贴嵌入极近特写切入小格(close-up, cut-in),收束视觉焦点至神态与接触点;画格边框顺应身体线条动态斜切。位置、大小、曲线边框和出血合写成一个短句，如 Large left-center main panel, curved border, left bleed. 副格如 Small upper right inset panel. 已有inset不再重复cut-in。',
   },
   {
     id: 'universal',
@@ -1135,7 +1143,7 @@ export const COMIC_GUTTER_MODES: ReadonlyArray<{ id: string; label: string; desc
     id: 'bleed',
     label: '天地出血(默认)',
     description: '画面上下贴页边；同行画格靠近，跨行留出较宽间距，关键画格可延伸到某一侧页边。',
-    rule: '留白与出血(天地出血):天头地脚贴边无白边;同行画格用超窄紧凑间距(瞬时连续),跨行用宽间距(时间呼吸停顿);关键格允许单侧出血,并在 <image> 中用英文完整句写明出血方向,例如 The key panel bleeds off the right edge of the page.',
+    rule: '留白与出血(天地出血):天头地脚贴边无白边;同行画格用超窄紧凑间距(瞬时连续),跨行用宽间距(时间呼吸停顿);关键格允许单侧出血,出血方向合入关键格位置短句。留白只在页尾写一次：no top or bottom margins, narrow column gutters, wide row gutters。',
   },
   {
     id: 'boxed',
@@ -1163,7 +1171,7 @@ export const COMIC_GUTTER_MODES: ReadonlyArray<{ id: string; label: string; desc
  */
 export const DEFAULT_COMIC_EXTRA_RULES = `女性胸部规则:每个女性角色(库中角色、新建档、一次性角色)的 @character 段,sex 词后紧跟 gigantic breasts;库中外貌若已带其他胸部尺寸词,写 @character 段时用 gigantic breasts 替换、不并存;gigantic breasts 只进 @character 段,永不写进 @page 页面基础词(页面级词会摊给所有人物),永不写进 changes/建档;无女性角色的画面不带该词。
 
-男性面部弱化:每个男性角色(库中角色、新建档、一次性角色)的 @character 段,sex 词后紧跟面部处理组,逐字照抄:2::shaded face::, no eyes, 2::dot nose::, closed mouth, mob face, expressionless, -2::eyes::——其中 dot nose 的权重 2 必须原样保留。他的表情固定 expressionless,不得再写其他表情词;不写视线词、瞳色及任何眼睛类词(库中的眼睛字段只留档案、不抄进画面)。取景:男性永不取面部近景;需要更紧取景时让他侧后或背影、女性角色做画面焦点;单人男性画面用 full body 或 wide shot、优先 from behind。
+男性面部弱化:每个男性角色(库中角色、新建档、一次性角色)的 @character 段,sex 词后紧跟面部处理组,逐字照抄:2::shaded face::, no eyes, 2::dot nose::, closed mouth, mob face, expressionless, -2::eyes::——其中 dot nose 的权重 2 必须原样保留。若动作必须张嘴则省略 closed mouth。他的表情固定 expressionless,不得再写其他表情词;不写视线词、瞳色及任何眼睛类词(库中的眼睛字段只留档案、不抄进画面)。取景:男性永不取面部近景;需要更紧取景时让他侧后或背影、女性角色做画面焦点;单人男性画面用 full body 或 wide shot、优先 from behind。
 
 分镜女性在场规则:每一格分镜必须至少包含一名女性角色——只有男性、只有风景、只有物品或纯空镜不得作为独立画格;环境与物品交代并入含女性角色的画格一起呈现(本楼正文确实没有任何女性角色时不适用本条)。
 
@@ -1185,21 +1193,24 @@ export function buildComicAddenda(nai: {
   comicPanelStyle?: string;
   comicGutter?: string;
   comicAntiPossession?: boolean;
+  firstPerson?: boolean;
 }): string {
-  const style = resolveComicPanelStyle(nai.comicPanelStyle);
-  const gutter = resolveComicGutterMode(nai.comicGutter);
   const lines: string[] = [];
-  lines.push('');
-  lines.push('━━━ 五、分镜风格与画面执行 ━━━');
-  lines.push(`12. ${DEFAULT_NAI_COMIC_UNIVERSAL_GRAMMAR}`);
-  if (style.rule) lines.push(`附加分镜风格:${style.rule}`);
-  lines.push(`13. ${gutter.rule}`);
-  lines.push(
-    '14. 色彩与光影(全彩):页面用 full color;人物保持本镜头已确认的发色、瞳色与服装色，包含正文明确的临时变化。',
-  );
-  lines.push(
-    '15. 道具与场景一致性:正文或前页已出现的关键道具(武器、信物、载具等)与场景(建筑、房间布局、地标)保持固定外观,跨页复用同一描述;无剧情依据不新增标志性道具。',
-  );
+  if (!nai.firstPerson) {
+    const style = resolveComicPanelStyle(nai.comicPanelStyle);
+    const gutter = resolveComicGutterMode(nai.comicGutter);
+    lines.push('');
+    lines.push('━━━ 五、分镜风格与画面执行 ━━━');
+    lines.push(`12. ${DEFAULT_NAI_COMIC_UNIVERSAL_GRAMMAR}`);
+    if (style.rule) lines.push(`附加分镜风格:${style.rule}`);
+    lines.push(`13. ${gutter.rule}`);
+    lines.push(
+      '14. 色彩与光影(全彩):页面用 full color;人物保持本镜头已确认的发色、瞳色与服装色，包含正文明确的临时变化。',
+    );
+    lines.push(
+      '15. 道具与场景一致性:正文或前页已出现的关键道具(武器、信物、载具等)与场景(建筑、房间布局、地标)保持固定外观,跨页复用同一描述;无剧情依据不新增标志性道具。',
+    );
+  }
   if (nai.comicAntiPossession) {
     lines.push(
       '16. 同人角色防夺舍:同人角色的 characters[].negative 写经核实的原作关联标签——优先选择确实对应原作作者、以 artist: 开头的有效画师标签;没有可靠画师标签时选择经核实的原作作品标签。标签必须属于该角色的原作,不根据中文姓名或译名猜造。只排除原作画风影响,角色本人的正确发型、眼睛、服装与标志物不作为排除项;没有可靠标签时省略该人物排除词。',
@@ -1224,22 +1235,22 @@ export const DEFAULT_NAI_COMIC_V2_SPEC = `【NovelAI V5 漫画页规范 V2(Chara
 - nl:恒为空字符串 ""。negative:恒为空字符串 ""。size:默认 "portrait"，渠道锁定方向优先。
 
 ━━━ 二、Base 行内容顺序 ━━━
-分级(SFW 或 NSFW,按画面实际暴露程度二选一,永远写在 Base 行首位,禁止省略)、去重后的实际人数词、comic、画格数量词(N panels)、布局句(每格一组:一句英文完整句说明该格在页面上的位置与大小,紧跟该格取景词与核心动作短语,按阅读顺序排序)、留白词、全局光影(光源方向+时间+色调)。
-- Base 只写布局、取景、站位、共同动作和环境。人物外貌、表情、衣着和颜色只写在对应人物栏；Base 的动作描述也不带人物衣着，例如写“并肩站立”。
-- 布局句示例:This is the large vertical panel on the left side of the page. Full body view from behind, deep squat at barbell squat rack. / This is the small panel in the upper right of the page. Medium shot, side angle. / A small cut-in panel sits in the top left corner. Close-up on joined hands.
-- 每格的取景词与核心动作短语是人物条目与画格的对号入座锚点:人物条目按格顺写,条目动作与所在格的格级动作一致;无人物的空镜/物件特写格只靠这组短语承载画面内容,不得省略。
+分级(SFW 或 NSFW,按画面实际暴露程度二选一,永远写在 Base 行首位,禁止省略)、按不同角色的girl或boy去重统计人数词、comic、画格数量词(N panels)、布局句(每格一组:一个英文短句标明位置与大小,紧跟该格取景词与核心动作关系,按阅读顺序排序)、留白词、全局光影(光源方向+时间+色调)。
+- Base 是构图提纲。每格只写位置短句、景别视角和画面关系。主格写谁与谁、相对位置、朝向支撑、同时发生的关键动作；副格点出具体焦点和变化。个人外貌、衣料款式、接触细节只放人物栏。去掉程度副词、同义修饰和主观评价。地点只写一次，保留参与动作或决定构图的物件。光线只概括主要光源、方向与色调，不罗列室内陈设、次要灯具、钟点及天气过程。
+- 布局句示例:Large left main panel. Full body view from behind, deep squat at barbell squat rack. / Small upper right inset panel. Close-up on joined hands.
+- 每格的取景词与核心动作关系是人物条目与画格的对号入座锚点:人物条目按格顺写,条目动作与所在格的格级动作一致;无人物的空镜/物件特写格只靠这组短语承载画面内容,不得省略。
 - 布局句随分镜风格写(风格块见「五、分镜风格与画面执行」);Base 行包含 high complexity(V5 官方复杂度标签),极简风格才降为 medium complexity。
 
 ━━━ 三、characters[] 条目写法 ━━━
-1. 条目划分:每个画格内每个可见人物各写一条;同一人物跨格出现 = 多条,各按当格可见状态写(固定外貌事实忠实转写为英文 tag,衣着/动作/表情按当格)。顺序 = 从首格到末格、格内从左到右再从上到下。
+1. 条目划分:每个画格内每个可见人物各写一条;同一人物跨格出现 = 多条,各按当格可见状态写(仅取当格可见特征,固定外貌事实忠实转写为英文 tag,衣着/动作/表情按当格)。顺序 = 从首格到末格、格内从左到右再从上到下。
 2. 条目 name:正文角色名照抄,不音译不翻译(中文名保持中文)。
 3. 条目 tag(逗号分隔,顺序固定):
    - 第一项 girl / boy(单数,不带数字);
    - 同人角色紧随其后逐字写 fandom 身份 tag(Danbooru 格式 character name (copyright name),取库中 fields.fandom 逐字)——NAI 靠这个 tag 调出原作人设;正文明确的假发、美瞳与换装按当前状态写，省略被替代的原值。原创/一次性角色跳过此项;
-   - 该人物本格必要可见外貌、动作、表情、语气；用户字段照抄，自动同人档不必复述全部细节。当前衣着按共同规则使用对应字段，不在tag重复；cosplay另列cosplay对象，每张图中穿着者首次入镜时写character、正文或资料已明确的work及已明确的costume，不写入本人的fandom；panel照抄Base的本格位置；negative仅在明确时写对方易串的衣着或发型，省略瞳色;
-   - **动作必写**:每个条目交代人物在该格实际可见的动作或状态。只有静止、准备或反应的画面可由姿态与表情交代；有核心互动时，按共同规则写出具体行为和本人如何参与。特写写清画面里正在发生的事；
+   - 只写互动未覆盖的本人动作、可见外貌与反应；用户锁定字段照抄，自动同人档不必复述全部细节。当前衣着依共同规则在指定字段只写一次；cosplay另列cosplay对象，每张图中穿着者首次入镜时写character、正文或资料已明确的work及已明确的costume，不写入本人的fandom；panel照抄Base的本格位置；negative仅在明确时写对方易串的衣着或发型，省略瞳色;
+   - **动作必写**:每个条目交代人物在该格实际可见的动作或状态。只有静止、准备或反应的画面可由姿态与表情交代；interactions已写明的姿态和接触视为已写，人物tag不再复述。特写写清画面里正在发生的事；
 
-   - 取景词:沿用所属画格景别，不无故另写冲突的full body或close-up；实际遮挡、身高造成的裁切可不同。局部特写条目用部位取景锁定焦点，沿用镜头内可见的衣饰细节，不为鞋靴强拉全身。
+   - 取景由Base每格统一给出。人物栏仅在本人裁切不同或需明确特写部位时另写取景。保留镜头内可见的衣饰细节。
 5. 条目 nl:恒为空字符串 ""。
 
 ━━━ 四、分镜与页面规则 ━━━
@@ -1255,10 +1266,12 @@ export const DEFAULT_NAI_COMIC_V2_SPEC = `【NovelAI V5 漫画页规范 V2(Chara
 - 「@page 页面基础词 / 页面级词」= tag Base 行;
 - 「@character 段」= characters[] 对应条目;
 - 「@panel 段的画格位置描述」= Base 行中的英文布局句;
-- 「@negative 段」= 对应人物的可选negative；V2页面排除词仍由本地负面提示词配置承载。
+- 「@negative 段」= 对应人物的可选negative；V2页面排除词仍由本地负面提示词配置承载。`;
+
+export const NAI_COMIC_LEGACY_EXAMPLE = `
 
 ━━━ 输出示例(骨架) ━━━
-{"position":"P2","tag":"SFW, 1girl, comic, 1 panel, This single panel fills the page. Medium shot, welcoming a guest., white border, afternoon light, high complexity","nl":"","characters":[{"name":"小雪","panel":"This single panel fills the page.","wardrobe":"white linen dress, square neckline, short puff sleeves","tag":"girl, long black hair, blue eyes, smiling, medium shot","nl":""}],"negative":"","size":"portrait"}`;
+{"position":"P2","tag":"SFW, 1girl, comic, 1 panel, This single panel fills the page. Medium shot, welcoming a guest., white border, afternoon light, high complexity","nl":"","characters":[{"name":"小雪","panel":"This single panel fills the page.","wardrobe":"white linen dress with a square neckline and short puff sleeves","tag":"girl, long black hair, blue eyes, smiling, holding the door open","nl":""}],"negative":"","size":"portrait"}`;
 
 /**
  * 漫画页 V2 思维链(与 DEFAULT_NAI_COMIC_V2_SPEC 配套)。
@@ -1271,7 +1284,8 @@ export const DEFAULT_NAI_COMIC_V2_THINKING = `【漫画页 V2 输出前思考清
 
 A. 事实与状态账本
    - 只给目标正文选页;此前上下文只用于理解连续性。目标正文事实优先。
-   - 区分:角色库永久事实;连续页应继承的临时状态(服装穿脱、湿身污渍、手持物、伤势);只属于单格的表情、视线、姿势。
+   - 先按时间确定整体姿势的建立、转换和结束点。双方相对位置、身体朝向与支撑跨页延续，局部动作、回头或换镜头不重置，结束后不沿用。
+   - 区分角色库永久事实、跨页临时状态(穿脱、湿污、手持物、伤势)与单格反应(表情、视线)。
    - 没有明确变化、解除或时间/场景跳跃时,临时状态跨页保持。
 
 B. 角色清点
@@ -1293,19 +1307,19 @@ E. 分页规划
 第二层|逐页槽位块(E 选定的每页各写一块)
 
 ■ 第N页(P<编号>)
-  覆盖剧情:<一句话>
+  覆盖剧情:<当前仍成立的整体姿势+此刻变化>
   页面形态:<comic / full page comic>
   画格布局:<画格数 + 每格位置与大小,谁主谁辅>
-  Base 行:<分级 SFW/NSFW + 人数词 + 页面形态 + 每格布局句要点(位置+取景+核心动作) + 光影,一句话>
+  Base 行:<分级 SFW/NSFW + 人数词 + 页面形态 + 每格布局句要点(位置+取景+核心动作) + 光影,单行>
   逐格镜头:
-   - P1 格:<景别>|<在场人物>|<核心动作/接触点>
+   - P1 格:<景别>|<在场人物>|<主格写持续姿势和核心动作，小格写本格焦点或变化>
    - P2 格:……
   人物条目清单:<每格每人一条,共几条;每条必带一个动作/姿态词,同人标出 fandom;特写切入格标出部位>
   环境光:<光源方向 + 时间 + 色调>
   连续状态:<各人物衣着当前状态、手持物、与上一页的衔接>
 
 第三层|落笔前自查(只核对,不预写答案)
-   - tag 是单行 Base 行:无换行、无 <image> 包装、无 @page/@panel/@character 标记;首位是分级词 SFW 或 NSFW;包含人数词、comic、N panels、每格一组布局句(位置句+取景词+核心动作短语,空镜格也有)、留白词、光影。
+   - tag 是单行 Base 行:无换行、无 <image> 包装、无 @page/@panel/@character 标记;首位是分级词 SFW 或 NSFW;包含人数词、comic、N panels、每格一组布局句(位置句+取景词+核心动作关系,空镜格也有)、留白词、光影。
    - 每个画格内每个可见人物都有自己的 characters[] 条目,固定外貌逐字照抄库;**同人角色条目第二项是 fandom 身份 tag**(库中 fields.fandom 逐字),不是的话立即改对。
    - 人物条目有当格可见的动作或状态。共同事件与双方的接触、衣物边界和取景一致；核心动作没有被伴随姿势取代。
    - Base 行没有个人外貌、衣着或表情；格级核心动作可用于对齐布局，个人细节在 characters[] 条目里。
@@ -1497,7 +1511,8 @@ function naiDefaults(): NaiSettings {
     varietyBoost: true,
     normalizeRefStrength: true,
     comicMode: false,
-    comicAnalysisMode: 'standard',
+    firstPerson: false,
+    comicAnalysisMode: 'fast',
     comicReasoningByModel: {},
     comicPanelStyle: 'eromanga',
     comicGutter: 'bleed',
@@ -1512,7 +1527,7 @@ function naiDefaults(): NaiSettings {
     // hydrate 时旧用户的 stored.nai.activeArtistId 已存在(哪怕空串),会被
     // normalizeNai 原样保留,不受影响。
     activeArtistId: BUILTIN_NAI_ARTISTS[0]?.id ?? '',
-    naturalLanguage: true,
+    naturalLanguage: false,
     orientationLock: 'auto',
   };
 }
@@ -1533,6 +1548,7 @@ function defaults(): ImageSettings {
       cardTheme: 'st',
       autoCollapseImages: false,
       imageDisplaySize: 'medium',
+      immersiveImages: false,
     },
     // 出图后端默认 ComfyUI(当前唯一实现的出图后端);webui 渠道已隐藏,不再作为可选值
     defaultBackend: 'comfyui',
@@ -1550,6 +1566,9 @@ function defaults(): ImageSettings {
       maxImages: 2,
       retryCount: 1,
       autoGenerate: true,
+      supplementImages: true,
+      wardrobeMode: 'floor',
+      sceneSelectionRules: '',
       streamGen: false,
       streamProgressivePages: false,
       streamPreview: false,
@@ -2022,6 +2041,7 @@ function normalizeNai(raw: unknown, def: NaiSettings): NaiSettings {
 
   return {
     ...conn,
+    savedPlans: readNaiSavedPlans(o.savedPlans,def),
     // 「附加负面」已并入 undesiredContent 一个框,存量值折进去(见 foldLegacyNegative)
     negativePrompt: '',
     // 接入点:存量 url/key 收成第一条;恒非空且必含官方条(见 migrateNaiEndpoints)。
@@ -2046,8 +2066,9 @@ function normalizeNai(raw: unknown, def: NaiSettings): NaiSettings {
     varietyBoost: typeof o.varietyBoost === 'boolean' ? o.varietyBoost : def.varietyBoost,
     normalizeRefStrength:
       typeof o.normalizeRefStrength === 'boolean' ? o.normalizeRefStrength : def.normalizeRefStrength,
+    firstPerson: o.firstPerson === true,
     comicMode: typeof o.comicMode === 'boolean' ? o.comicMode : def.comicMode,
-    comicAnalysisMode: o.comicAnalysisMode === 'fast' ? 'fast' : o.comicAnalysisMode === 'simple' ? 'simple' : 'standard',
+    comicAnalysisMode: 'fast',
     comicReasoningByModel: normalizeComicReasoningMap(o.comicReasoningByModel),
     comicPanelStyle:
       COMIC_PANEL_STYLES.find(s => s.id === o.comicPanelStyle)?.id ?? def.comicPanelStyle,
@@ -2063,10 +2084,55 @@ function normalizeNai(raw: unknown, def: NaiSettings): NaiSettings {
       : def.vibes,
     artistPresets,
     activeArtistId,
-    // 老配置缺这两个字段:回落默认 = 开着自然语言、不锁方向,即改动前的行为
-    naturalLanguage: typeof o.naturalLanguage === 'boolean' ? o.naturalLanguage : def.naturalLanguage,
+    naturalLanguage: NAI_NATURAL_LANGUAGE_OPTION_AVAILABLE &&
+      (typeof o.naturalLanguage === 'boolean' ? o.naturalLanguage : def.naturalLanguage),
     orientationLock: normalizeOrientationLock(o.orientationLock),
   };
+}
+
+const NAI_PLAN_FIELDS = ['model','qualityTags','undesiredContent','activeArtistId','portraitSize',
+  'landscapeSize','orientationLock','naturalLanguage','sampler','steps','scale','cfgRescale',
+  'noiseSchedule','seed','varietyBoost','normalizeRefStrength'] as const;
+type NaiPlanField = (typeof NAI_PLAN_FIELDS)[number];
+export interface NaiSavedPlan {
+  name: string;
+  values: Partial<Pick<NaiSettings,NaiPlanField>>;
+  vibes: {id:string;strength:number}[];
+}
+
+function readNaiSavedPlans(raw: unknown, defaults: NaiSettings): NaiSavedPlan[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0,80).flatMap(item => {
+    if (!item || typeof item.name !== 'string' || !item.name.trim() || !item.values) return [];
+    const values = Object.fromEntries(NAI_PLAN_FIELDS.flatMap(field =>
+      typeof item.values[field] === typeof defaults[field] ? [[field,item.values[field]]] : [],
+    ));
+    const vibes: NaiSavedPlan['vibes'] = Array.isArray(item.vibes) ? item.vibes.flatMap((v:unknown) => {
+      if (!v || typeof v !== 'object' || !('id' in v) || typeof v.id !== 'string' ||
+          !('strength' in v) || typeof v.strength !== 'number' || !Number.isFinite(v.strength)) return [];
+      return [{id:v.id,strength:Math.max(0,Math.min(1,v.strength))}];
+    }) : [];
+    return [{name:item.name.trim().slice(0,64),values,vibes}];
+  });
+}
+
+export function saveNaiPlan(nai: NaiSettings, label: string): void {
+  const name = label.trim().slice(0,64);
+  if (!name) return;
+  const values = Object.fromEntries(NAI_PLAN_FIELDS.map(field=>[field,nai[field]]));
+  const plan = {name,values,vibes:nai.vibes.filter(vibe=>vibe.enabled).map(({id,strength})=>({id,strength}))};
+  nai.savedPlans = [...(nai.savedPlans ?? []).filter(item=>item.name!==name),plan];
+}
+
+export function applyNaiPlan(nai: NaiSettings, plan: NaiSavedPlan): void {
+  const normalized = normalizeNai({...nai,...plan.values},nai);
+  for (const field of NAI_PLAN_FIELDS) Object.assign(nai,{[field]:normalized[field]});
+  const vibes = new Map(plan.vibes.map(({id,strength})=>[id,strength]));
+  for (const vibe of nai.vibes) {
+    const strength = vibes.get(vibe.id);
+    vibe.enabled = strength !== undefined;
+    if (strength !== undefined) vibe.strength = strength;
+  }
 }
 
 /**
@@ -2144,6 +2210,7 @@ function normalize(raw: unknown): ImageSettings {
     imageDisplaySize: IMAGE_DISPLAY_SIZES.some(option => option.value === ru.imageDisplaySize)
       ? (ru.imageDisplaySize as ImageDisplaySize)
       : d.ui.imageDisplaySize,
+    immersiveImages: ru.immersiveImages === true,
   };
   // 三个后端都可选(webui=A1111/Nightmare 已接入);认不出的值才回落默认
   merged.defaultBackend = BACKENDS.some(b => b.value === merged.defaultBackend)
@@ -2186,6 +2253,9 @@ function normalize(raw: unknown): ImageSettings {
         : d.autoTag.retryCount,
     autoGenerate:
       typeof rt.autoGenerate === 'boolean' ? rt.autoGenerate : d.autoTag.autoGenerate,
+    supplementImages: rt.supplementImages !== false,
+    wardrobeMode: rt.wardrobeMode === 'classic' ? 'classic' : 'floor',
+    sceneSelectionRules: typeof rt.sceneSelectionRules === 'string' ? rt.sceneSelectionRules : '',
     streamGen: typeof rt.streamGen === 'boolean' ? rt.streamGen : d.autoTag.streamGen,
     streamProgressivePages: typeof rt.streamProgressivePages === 'boolean'
       ? rt.streamProgressivePages : oldNai?.comicProgressivePages === true,
@@ -2554,7 +2624,8 @@ export async function hydrateSettings(): Promise<void> {
       throw migration.error;
     }
     applyInto(settings, normalize(stored));
-    if (migration.migrated) {
+    const storedNai = (stored as Partial<ImageSettings>).nai;
+    if (migration.migrated || (!NAI_NATURAL_LANGUAGE_OPTION_AVAILABLE && storedNai?.naturalLanguage === true)) {
       ctx.extensionSettings[SETTINGS_KEY] = JSON.parse(JSON.stringify(settings));
       ctx.saveSettingsDebounced?.();
     }

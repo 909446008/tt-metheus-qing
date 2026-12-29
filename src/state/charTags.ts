@@ -13,7 +13,12 @@ import { reactive } from 'vue';
  * charTagLib 只是响应式派生缓存:合并基线(本聊天优先,全局补同名空缺) + 按楼层物理顺序重放自动变化。
  */
 
-export type CharTagField = 'fandom' | 'sex' | 'hair' | 'eyes' | 'skin' | 'body' | 'extra' | 'outfit';
+type OriginalCharTagField = 'fandom' | 'sex' | 'hair' | 'eyes' | 'skin' | 'body' | 'extra' | 'outfit';
+export const INTIMATE_CHAR_TAG_FIELDS = ['nippleAppearance'] as const;
+export const DETAIL_CHAR_TAG_FIELDS = ['age','face','eyeShape','brows','nose','lips','height','chest','waist','hips', ...INTIMATE_CHAR_TAG_FIELDS] as const;
+export type DetailCharTagField = typeof DETAIL_CHAR_TAG_FIELDS[number];
+export type CharTagField = OriginalCharTagField | DetailCharTagField;
+type CharTagFields = Record<OriginalCharTagField, string> & Partial<Record<DetailCharTagField, string>>;
 
 export const CHAR_TAG_FIELDS: readonly CharTagField[] = [
   'fandom',
@@ -24,6 +29,7 @@ export const CHAR_TAG_FIELDS: readonly CharTagField[] = [
   'body',
   'extra',
   'outfit',
+  ...DETAIL_CHAR_TAG_FIELDS,
 ];
 
 export const CHAR_TAG_FIELD_LABELS: Record<CharTagField, string> = {
@@ -32,9 +38,12 @@ export const CHAR_TAG_FIELD_LABELS: Record<CharTagField, string> = {
   hair: '头发',
   eyes: '眼睛',
   skin: '肤色',
-  body: '体型',
+  body: '整体体格',
   extra: '标志特征',
   outfit: '固定着装',
+  age: '年龄感', face: '脸型', eyeShape: '眼形', brows: '眉毛', nose: '鼻子', lips: '嘴唇',
+  height: '身高', chest: '胸部', waist: '腰腹', hips: '臀胯',
+  nippleAppearance: '乳头与乳晕',
 };
 
 export type CharTagSource = 'book' | 'manual' | 'ai';
@@ -52,7 +61,7 @@ export interface CharTagChangeRecord {
 
 export interface CharTagEntry {
   name: string;
-  fields: Record<CharTagField, string>;
+  fields: CharTagFields;
   raw: string;
   nl: string;
   source: CharTagSource;
@@ -63,7 +72,7 @@ export interface CharTagEntry {
 export interface CharTagNewOp {
   kind: 'new';
   name: string;
-  fields: Record<CharTagField, string>;
+  fields: CharTagFields;
   raw: string;
   nl: string;
   source: 'book' | 'ai';
@@ -120,9 +129,9 @@ export function mergeCharTagSeed(
   chatBaseEntries: CharTagEntry[],
   globalEntries: CharTagEntry[],
 ): CharTagEntry[] {
-  if (!globalEntries.length) return chatBaseEntries;
-  const chatNames = new Set(chatBaseEntries.map(entry => entry.name));
-  return [...chatBaseEntries, ...globalEntries.filter(entry => !chatNames.has(entry.name))];
+  const chat = chatBaseEntries.filter(entry => !charFieldsEmpty(entry.fields));
+  const chatNames = new Set(chat.map(entry => entry.name));
+  return [...chat, ...globalEntries.filter(entry => !charFieldsEmpty(entry.fields) && !chatNames.has(entry.name))];
 }
 
 /**
@@ -135,9 +144,9 @@ export function computeLockedCharTagNames(
   globalEntries: CharTagEntry[],
 ): Set<string> {
   if (!globalEntries.length) return new Set();
-  const chatNames = new Set(chatBaseEntries.map(entry => entry.name));
+  const chatNames = new Set(chatBaseEntries.filter(entry => !charFieldsEmpty(entry.fields)).map(entry => entry.name));
   return new Set(
-    globalEntries.filter(entry => !chatNames.has(entry.name)).map(entry => entry.name),
+    globalEntries.filter(entry => !charFieldsEmpty(entry.fields) && !chatNames.has(entry.name)).map(entry => entry.name),
   );
 }
 
@@ -151,15 +160,14 @@ export function lockedCharTagNames(): ReadonlySet<string> {
 }
 
 export function emptyCharFields(): Record<CharTagField, string> {
-  return { fandom: '', sex: '', hair: '', eyes: '', skin: '', body: '', extra: '', outfit: '' };
+  return Object.fromEntries(CHAR_TAG_FIELDS.map(field => [field, ''])) as Record<CharTagField, string>;
 }
 
-export function charFieldsEmpty(fields: Record<CharTagField, string>): boolean {
+export function charFieldsEmpty(fields: CharTagFields): boolean {
   return CHAR_TAG_FIELDS.every(field => !(fields[field] ?? '').trim());
 }
 
-export function buildEntryTag(entry: Pick<CharTagEntry, 'fields' | 'raw'>): string {
-  if (entry.raw.trim() && charFieldsEmpty(entry.fields)) return entry.raw.trim();
+export function buildEntryTag(entry: Pick<CharTagEntry, 'fields'>): string {
   return CHAR_TAG_FIELDS.map(field => (entry.fields[field] ?? '').trim())
     .filter(Boolean)
     .join(', ');
@@ -193,12 +201,12 @@ function normalizeHistory(raw: unknown): CharTagChangeRecord[] {
   return out;
 }
 
-function normalizeFields(raw: unknown): Record<CharTagField, string> {
-  const fields = emptyCharFields();
+function normalizeFields(raw: unknown): CharTagFields {
+  const fields: CharTagFields = { fandom: '', sex: '', hair: '', eyes: '', skin: '', body: '', extra: '', outfit: '' };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return fields;
   for (const field of CHAR_TAG_FIELDS) {
     const value = (raw as Record<string, unknown>)[field];
-    if (typeof value === 'string') fields[field] = value.trim();
+    if (typeof value === 'string' && (value.trim() || Object.hasOwn(fields,field))) fields[field] = value.trim();
   }
   return fields;
 }
@@ -345,7 +353,7 @@ export function applyCharTagOps(
     // 锁定角色(全局库)不接受 AI changes:无论 new 还是 set 一律丢弃
     if (locked?.has(op.name)) continue;
     if (op.kind === 'new') {
-      if (out.some(entry => entry.name === op.name)) continue;
+      if (charFieldsEmpty(op.fields) || out.some(entry => entry.name === op.name)) continue;
       const entry: CharTagEntry = {
         name: op.name,
         fields: { ...op.fields },
@@ -368,12 +376,10 @@ export function applyCharTagOps(
     }
 
     const entry = out.find(candidate => candidate.name === op.name);
-    if (!entry) continue;
-    if (op.field !== 'raw' && op.field !== 'nl' && entry.raw.trim() && charFieldsEmpty(entry.fields)) continue;
-    const current = op.field === 'raw' ? entry.raw : op.field === 'nl' ? entry.nl : entry.fields[op.field];
+    if (!entry || op.field === 'raw') continue;
+    const current = op.field === 'nl' ? entry.nl : entry.fields[op.field] ?? '';
     if (current === op.value) continue;
-    if (op.field === 'raw') entry.raw = op.value;
-    else if (op.field === 'nl') entry.nl = op.value;
+    if (op.field === 'nl') entry.nl = op.value;
     else entry.fields[op.field] = op.value;
     entry.source = 'ai';
     entry.desc = '';
@@ -419,7 +425,7 @@ export function recomputeCharTags(): void {
   const chat = getContext()?.chat ?? [];
   charTagLib.entries = deriveCharTags(mergedSeedEntries(), chat, chat.length, lockedCharTagNames());
   charTagBaseNames.clear();
-  for (const entry of baseEntries) charTagBaseNames.add(entry.name);
+  for (const entry of baseEntries) if (!charFieldsEmpty(entry.fields)) charTagBaseNames.add(entry.name);
 }
 
 export function hydrateCharTags(): void {
@@ -517,8 +523,8 @@ export function upsertCharTag(
       if (previous.fields[field] !== next.fields[field]) {
         pushHistory(next, {
           field,
-          from: previous.fields[field],
-          to: next.fields[field],
+          from: previous.fields[field] ?? '',
+          to: next.fields[field] ?? '',
           reason: '手动编辑',
           floor: -1,
           at,

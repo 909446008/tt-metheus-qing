@@ -12,6 +12,16 @@ const freeImages = computed(() => naiDefaultFreeImages(account.value?.usage ?? n
 const updatedLabel = computed(() => updated.value ? new Date(updated.value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '');
 const tierLabel = computed(() => account.value?.tier === null || !account.value ? '' : ['Free', 'Tablet', 'Scroll', 'Opus'][account.value.tier] || '');
 
+const expiry = computed(() => {
+  const end = account.value?.expiresAt;
+  if (!end) return null;
+  const remaining = end - updated.value;
+  const days = Math.ceil(remaining / 86400000);
+  const date = new Date(end).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const label = remaining <= 0 ? '已到期' : remaining < 86400000 ? '不足 1 天' : '剩余 ' + days + ' 天';
+  return { date, label, soon: days <= 3 };
+});
+
 async function refresh() {
   clearTimeout(debounce);
   if (loading.value || !configured.value) return;
@@ -62,6 +72,7 @@ onBeforeUnmount(() => {
         <span class="nai-account__label">Anlas 余额</span>
         <strong>{{ number(account.totalAnlas) }}</strong>
         <span class="nai-account__detail">订阅 {{ number(account.subscriptionAnlas) }} · 购买 {{ number(account.purchasedAnlas) }}</span>
+        <span v-if="expiry" class="nai-account__detail" :style="expiry.soon ? {color:'var(--bbi-accent)'} : {}">会员到期 {{ expiry.date }}（{{ expiry.label }}）</span>
       </div>
       <div class="nai-account__value">
         <span class="nai-account__label">V5 免费额度</span>

@@ -13,7 +13,7 @@ export function beginGeneration(chatId: string, type: unknown, dryRun: unknown):
 
 /** Consume the generation only when its final rendered message belongs to the same run and chat. */
 export function consumeGeneration(chatId: string, type: unknown): boolean {
-  if (!pending || pending.chatId !== chatId || pending.type !== type) return false;
+  if (!pending || pending.chatId !== chatId || (pending.type !== type && !(pending.type === 'continue' && type === 'appendFinal'))) return false;
   pending = null;
   return true;
 }

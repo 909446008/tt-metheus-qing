@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import StopWork from "@/components/StopWork.vue";
 import Icon from '@/components/Icon.vue';
 import NavBar from '@/components/NavBar.vue';
 import FloatingOrb from '@/components/FloatingOrb.vue';
@@ -128,6 +129,7 @@ const windowStyle = computed(() => {
             <!-- 题首 -->
             <header class="bbi-head">
               <span class="bbi-brand-name">柏宝绘</span>
+              <StopWork v-if="!ui.showOrb">停止生成</StopWork>
               <div class="bbi-quick-limits" role="group" aria-label="单楼图片数量快捷设置">
                 <span class="bbi-quick-limits-title">单楼图片数</span>
                 <label title="每条 AI 回复要求的最少图片数，0 允许不出图；从下一轮生效">
@@ -138,6 +140,13 @@ const windowStyle = computed(() => {
                   <span>最多</span><input v-model.number="quickMaximum" type="number" min="1" step="1"
                     aria-label="单楼最多图片数" />
                 </label>
+                <label title="流式配图不足时，在正文结束后补到最低张数"><input type="checkbox" v-model="settings.autoTag.supplementImages" />文末补图</label>
+                <button v-if="settings.defaultBackend === 'nai' && settings.nai.model.includes('nai-diffusion-5') && settings.nai.comicMode"
+                  type="button" class="bbi-view-toggle" :aria-pressed="!!settings.nai.firstPerson"
+                  :title="settings.nai.firstPerson ? '切换为漫画分镜' : '切换为第一视角单图'"
+                  @click="settings.nai.firstPerson = !settings.nai.firstPerson">
+                  {{ settings.nai.firstPerson ? '第一视角' : '漫画' }} ⇄
+                </button>
               </div>
               <div class="bbi-head-actions">
                 <button class="bbi-icon-btn" type="button" :title="`切换主题:${nextTheme.label}`" @click="cycleTheme">
@@ -191,10 +200,12 @@ const windowStyle = computed(() => {
 }
 .bbi-head { gap: 8px; flex-wrap: wrap; }
 .bbi-brand-name { flex-shrink: 0; }
-.bbi-quick-limits { display: flex; gap: 8px; margin-right: auto; }
+.bbi-quick-limits { display: flex; flex-wrap: wrap; gap: 8px; margin-right: auto; }
+.bbi-view-toggle { padding: 3px 9px; min-height: 32px; border: 1px solid var(--bbi-line); border-radius: var(--bbi-radius-sm); background: var(--bbi-surface-2); color: var(--bbi-ink); font-size: 12px; white-space: nowrap; cursor: pointer; }
+.bbi-view-toggle[aria-pressed="true"] { color: var(--bbi-accent); border-color: currentColor; }
 .bbi-quick-limits-title { align-self: center; white-space: nowrap; font-size: 12px; color: var(--bbi-ink-soft); }
 .bbi-quick-limits label { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--bbi-ink-soft); }
-.bbi-quick-limits input { width: 44px; min-height: 32px; border: 1px solid var(--bbi-line); border-radius: var(--bbi-radius-sm); background: var(--bbi-surface-2); color: var(--bbi-ink); text-align: center; }
+.bbi-quick-limits input[type="number"] { width: 44px; min-height: 32px; border: 1px solid var(--bbi-line); border-radius: var(--bbi-radius-sm); background: var(--bbi-surface-2); color: var(--bbi-ink); text-align: center; }
 .bbi-quick-limits input:focus-visible { outline: 2px solid var(--bbi-accent); outline-offset: 1px; }
 @media (max-width: 480px) {
   .bbi-quick-limits { order: 3; width: 100%; }

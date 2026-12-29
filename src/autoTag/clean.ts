@@ -9,6 +9,23 @@ import { withComicCosplay } from '@/comic/costume';
  */
 
 const RE_THINK_BLOCK = /<think(?:ing)?\b[\s\S]*?<\/think(?:ing)?>/gi;
+// Only explicit planning wrappers. Do not match generic <plan>, <content> or scene metadata.
+const RE_PLANNING = /<(wave_plan|cot|chain_of_thought|reasoning)(?=[\s>])[^>]*?(?<!\/)>(?:(?!<\/?(?:content|now_plot|bbs_start)\b)[\s\S])*?<\/\1\s*>/gi;
+export function stripPlanning(text:string):string {
+  return text.replace(RE_PLANNING,'');
+}
+
+export function maskPlanningMarkers(text:string):string {
+  const hidden=rangesForRegex(text,RE_PLANNING);
+  // While a block is streaming, ignore example markers until its closing tag arrives.
+  const partial=/<(wave_plan|cot|chain_of_thought|reasoning)(?=[\s>])[^>]*?(?<!\/)>/gi;
+  for(const match of text.matchAll(partial)){
+    if(hidden.some(r=>r.start<=match.index! && match.index!<r.end))continue;
+    const end=text.slice(match.index!+match[0].length).search(/<(?:content|now_plot|bbs_start)\b/i);
+    hidden.push({start:match.index!,end:end<0?text.length:match.index!+match[0].length+end});
+  }
+  return maskedSource(text,hidden);
+}
 const RE_DRAFT_BLOCK = /<(draft(?:_notes)?)(?=[\s>])[^>]*>[\s\S]*?<\/\1\s*>/gi;
 const RE_STORY_WRAPPER = /<\/?now_plot(?=[\s/>])[^>]*>/gi;
 const RE_START = /<bbs_start\b[^>]*>([\s\S]*?)<\/bbs_start>/gi;
@@ -99,7 +116,7 @@ function clampToStoryBody(
 
 /** 历史楼层与柏宝书 cleanBody 同口径；本插件的 bbi_image 必须保留供角色外貌续接。 */
 export function cleanHistoryText(mes: string, tags: string[]): string {
-  return clampToStoryBody(mes, tags, true)
+  return clampToStoryBody(stripPlanning(mes), tags, true)
     .replace(RE_START, (_, value) => `(起始时间:${String(value).trim()})`)
     .replace(RE_END, (_, value) => `(结束时间:${String(value).trim()})`).replace(new RegExp(MARKER_REGEX_SOURCE, 'g'), '');
 }
@@ -289,9 +306,9 @@ function targetRemovalRanges(source: string, tags: string[]): RemovalRange[] {
  * 目标正文删除同款噪声和时间标签，并只给保留下来的非空物理行追加段尾位置 ID。
  * 每个 ID 直接保存原始 sourceLine，不再要求模型复制原文，也不依赖清洗后文本反查。
  */
-export function prepareTargetText(mes: string, tags: string[]): PreparedTargetText {
+export function prepareTargetText(mes: string, tags: string[], preservePlanning=false): PreparedTargetText {
   const source = String(mes ?? '');
-  const ranges = mergeRanges([...targetRemovalRanges(source, tags), ...rangesForRegex(source, new RegExp(MARKER_REGEX_SOURCE, 'g'))]);
+  const ranges = mergeRanges([...targetRemovalRanges(source, tags), ...(preservePlanning ? [] : rangesForRegex(source,RE_PLANNING)), ...rangesForRegex(source, new RegExp(MARKER_REGEX_SOURCE, 'g'))]);
   const segments = sourceLineRanges(source)
     .map(line => ({ sourceLine: line.index, text: retainedLineText(source, line, ranges) }))
     .filter(segment => !!segment.text)

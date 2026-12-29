@@ -180,17 +180,27 @@ type CheckWorldInfoFn = (
  * 才能逐条渲染——而 getWorldInfoPrompt 只吐拼好的字符串,元信息全丢。
  * 取不到(旧版/路径变动)时返回 null,调用方据此降级回 getWorldInfoPrompt。
  */
-let checkWorldInfoModule: Promise<CheckWorldInfoFn | null> | undefined;
-export function getCheckWorldInfo(): Promise<CheckWorldInfoFn | null> {
-  // Cache only the module entry point (including an unavailable path), never activated worldbook content.
-  return checkWorldInfoModule ??= (async () => {
+let worldInfoModule: Promise<Record<string, unknown> | null> | undefined;
+function getWorldInfoModule(): Promise<Record<string, unknown> | null> {
+  return worldInfoModule ??= (async () => {
     try {
       const wiPath = '/scripts/world-info.js';
-      const mod: Record<string, unknown> = await import(/* @vite-ignore */ wiPath);
-      const fn = mod.checkWorldInfo;
-      return typeof fn === 'function' ? (fn as CheckWorldInfoFn) : null;
+      return await import(/* @vite-ignore */ wiPath);
     } catch { return null; }
   })();
+}
+
+export async function getCheckWorldInfo(): Promise<CheckWorldInfoFn | null> {
+  const fn = (await getWorldInfoModule())?.checkWorldInfo;
+  return typeof fn === 'function' ? fn as CheckWorldInfoFn : null;
+}
+
+/** Entries from books attached to this chat by the host, including inactive keywords. */
+export async function getAttachedWorldInfoEntries(): Promise<WorldInfoEntry[] | undefined> {
+  const fn = (await getWorldInfoModule())?.getSortedEntries;
+  if (typeof fn !== 'function') return;
+  const entries: unknown = await fn();
+  return Array.isArray(entries) ? entries as WorldInfoEntry[] : undefined;
 }
 
 /**

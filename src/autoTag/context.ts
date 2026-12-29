@@ -1,5 +1,5 @@
 import type { STContext, STMessage, WorldInfoEntry } from '@/st/context';
-import { getCheckWorldInfo, getContext, getEjsTemplate } from '@/st/context';
+import { getAttachedWorldInfoEntries, getCheckWorldInfo, getContext, getEjsTemplate } from '@/st/context';
 import { isWorldInfoEntryExcluded, sortWorldInfoEntriesLikeST } from '@/autoTag/excludes';
 import { stripCustomTags } from '@/autoTag/clean';
 import { settings } from '@/state/settings';
@@ -136,6 +136,60 @@ function buildScanText(chat: STMessage[], targets: number[], name1: string, name
 // ST 内部:WI 实际预算 = world_info_budget(默认25%) × maxContext,超出即截断条目(蓝灯也不例外)。
 // 摘要场景要「激活的一条都不漏」,故传一个极大的 maxContext,让预算大到不可能溢出。
 const HUGE_WI_CONTEXT = 1_000_000_000;
+const appearanceLine = /外[貌观]|容貌|五官|眼[睛形尾瞳部]|瞳[色孔]|眉|脸[型庞颊]|[银金黑白红蓝棕灰]发|[头长短卷直]发|发[型色质]|鼻|嘴唇|唇形|肤色|皮肤|身[高材形]|体[型态格]|肩[宽背线]|胸[部围型]|乳房|罩杯|三围|腰[线围部]|臀|腿[部型长]|雀斑|疤痕|性别|年龄|\b(?:appearance|hair|eyes?|(?:eye)?brows?|face|noses?|lips?|skin|height|build|physique|frame|shoulders?|breasts?|bust|waist|hips?|legs?|freckles|scars?|age|gender)\b/i;
+const intimateAppearance = /乳头|乳晕|外阴|阴唇|阴阜|阴蒂|阴毛|\b(?:nipples?|areol(?:a|ae|as)|vulv(?:a|ae|as)|labia|clitoris|mons pubis|pubic hair)\b/i;
+const visualAttribute = /形状|形态|颜色|色泽|大小|尺寸|毛发|\b(?:shape|colou?r|size|hair)\b/i;
+
+function pickCharacterAppearance(content: string): string {
+  let sectionIndent: number | undefined;
+  let skippedIndent: number | undefined;
+  return content.split(/\r?\n/).flatMap(line => {
+    if (!line.trim()) return [];
+    const indent = line.match(/^\s*/)?.[0].length ?? 0;
+    if (skippedIndent !== undefined && indent > skippedIndent) return [];
+    skippedIndent = undefined;
+    if (sectionIndent !== undefined && indent <= sectionIndent) sectionIndent = undefined;
+    const label = line.match(/^\s*(?:[-*#]+\s+)?([^:：]{1,32})[:：]/)?.[1];
+    if (label && /^(?:腿部|腿型|腿部特征|肩背|肩部|肩宽|外阴|外阴外观|阴唇|阴阜|阴蒂|阴毛|legs?|shoulders?|vulva(?:Appearance)?)$/i.test(label.trim())) {
+      skippedIndent = indent;
+      return [];
+    }
+    if (label && intimateAppearance.test(label)) sectionIndent = indent;
+    if (sectionIndent !== undefined && indent > sectionIndent && label && visualAttribute.test(label)) return [line];
+    return line.split(/(?<=[。！？])/).filter(sentence => appearanceLine.test(sentence) || intimateAppearance.test(sentence));
+  }).join('\n');
+}
+
+/** Only include relevant appearance text from entries that identify this character. */
+export async function fetchCharacterAppearance(name: string, floor: number): Promise<string> {
+  const normalize = (text: string) => text.normalize('NFKC').trim().toLowerCase();
+  const compact = (text: string) => normalize(text).replace(/[\[\]【】()（）\s:：_·-]/g,'');
+  const target = normalize(name);
+  if (!target) return '';
+  const owns = (entry: WorldInfoEntry) => {
+    const explicit = [...String(entry.content ?? '').matchAll(/(?:^|\n)[ \t>*#-]*(?:姓名|角色名|人物名|name)\s*[:：]\s*([^\n,，;；]+)/gi)]
+      .map(match => normalize(match[1]));
+    if (explicit.length) return new Set(explicit).size === 1 && explicit[0] === target;
+    const title = compact(String(entry.comment ?? '').replace(/角色|人物|外貌|外观|设定|档案|资料|\b(?:character|profile|appearance)\b/gi,''));
+    const keys = Array.isArray(entry.key) ? entry.key.filter((key): key is string => typeof key === 'string' && !!key.trim()) : [];
+    return title === compact(name) || keys.length === 1 && normalize(keys[0]) === target;
+  };
+  let attached = await getAttachedWorldInfoEntries();
+  if (!attached) {
+    const check = await getCheckWorldInfo();
+    if (!check) {
+      const text = await fetchWorldInfoViaPrompt([name], floor, content => owns({content}));
+      return pickCharacterAppearance(text);
+    }
+    const result = await check([name], HUGE_WI_CONTEXT, true);
+    attached = [...(result.allActivatedEntries?.values() ?? [])];
+  }
+  const entries = attached.filter(entry => !entry.disable && !isWorldInfoEntryExcluded(entry,settings.excludes) && owns(entry));
+  return joinWorldInfoChunks(await Promise.all(sortWorldInfoEntriesLikeST(entries).map(async entry => {
+    const rendered = await renderWorldInfoContent(String(entry.content ?? ''),entry,floor);
+    return pickCharacterAppearance(rendered);
+  })));
+}
 
 /**
  * 渲染世界书条目内容,让副 API 拿到「执行后」的成品而非原文:
@@ -174,6 +228,7 @@ async function renderWorldInfoContent(
 async function fetchWorldInfoViaPrompt(
   scanText: string[],
   refFloor: number | undefined,
+  select?: (content: string) => boolean,
 ): Promise<string> {
   const fn = getContext()?.getWorldInfoPrompt;
   if (typeof fn !== 'function') return '';
@@ -188,7 +243,8 @@ async function fetchWorldInfoViaPrompt(
   for (const e of res.anBefore ?? []) if (typeof e === 'string') chunks.push(e);
   for (const e of res.anAfter ?? []) if (typeof e === 'string') chunks.push(e);
   // 逐块渲染(展宏 + EJS);此路径拿不到条目对象,EJS 仅带当前状态上下文(无 world_info),但仍按 refFloor 取变量
-  const rendered = await Promise.all(chunks.map(c => renderWorldInfoContent(c, undefined, refFloor)));
+  const selected = select ? chunks.flatMap(chunk => chunk.split(/\n\s*\n/)).filter(select) : chunks;
+  const rendered = await Promise.all(selected.map(c => renderWorldInfoContent(c, undefined, refFloor)));
   return joinWorldInfoChunks(rendered);
 }
 
@@ -247,7 +303,8 @@ export async function fetchWorldInfo(
 /** Local matching only: do not send established character profiles or general rules to fast analysis. */
 export function needsCharacterReference(entry: WorldInfoEntry, selection: { knownCharacters: ReadonlySet<string>; targetText: string }): boolean {
   const content = String(entry.content ?? '');
-  if (!DYNAMIC_WORLD_TEXT.test(content) && !/(?:外貌|外观|发色|发型|长发|短发|瞳色|眼睛|头发|身高|体型|衣着|身穿|穿着|服装|appearance|hair|eyes|outfit|wearing|height|physique)/i.test(content)) return false;
+  if (!DYNAMIC_WORLD_TEXT.test(content) && !appearanceLine.test(content) && !intimateAppearance.test(content) &&
+      !/(?:衣着|身穿|穿着|服装|\b(?:outfit|wearing)\b)/i.test(content)) return false;
   const explicitNames = Array.from(content.matchAll(/(?:^|\n)\s*(?:姓名|角色名|人物名|name)\s*[:：]\s*([^\n,，;；]+)/gi), match => match[1].trim());
   const keys = Array.isArray(entry.key) ? entry.key.filter((key): key is string => typeof key === 'string' && !!key.trim()) : [];
   const mentioned = [...keys, ...explicitNames].filter(name => selection.targetText.includes(name));

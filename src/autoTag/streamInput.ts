@@ -1,11 +1,12 @@
 /** Read the existing main response independently of the host's display loop.
- * No request/body/header is changed, and the original Response is returned.
+ * A story owner can add a reminder to its outgoing copy. Return the original Response.
  * An owner chooses exactly one input path; display events remain the fallback.
  */
 export interface StreamInputOwner {
   chatId: string;
   type: string;
   valid: () => boolean;
+  remind?: (body: { messages?: unknown }, raw: string) => boolean;
   text: (text: string) => void;
   done: () => void;
   hostDone?: () => void;
@@ -70,7 +71,9 @@ export class StreamInput {
     const wrapper: typeof fetch = async (input, init) => {
       // Older wrappers can remain inside another extension's async delegate
       // chain. Only our newest wrapper may claim the response.
-      const run = this.wrapper === wrapper ? this.requestOwner(input, init) : undefined;
+      const request = this.wrapper === wrapper ? this.storyRequest(input, init) : undefined;
+      const run = request?.run;
+      if (request?.body) init = { ...init, body: request.body };
       if (run) { run.route = 'response'; run.claimed = true; this.log('stream:input-request-claimed', { source: 'response' }); }
       let response: Response;
       try { response = await original.call(target, input, init); }
@@ -148,7 +151,7 @@ export class StreamInput {
 
   private alive(run: InputRun): boolean { return !this.disposed && this.run === run && run.owner.valid(); }
 
-  private requestOwner(input: RequestInfo | URL, init?: RequestInit): InputRun | undefined {
+  private storyRequest(input: RequestInfo | URL, init?: RequestInit): { run?: InputRun; body?: string } | undefined {
     const run = this.run;
     if (!run || !this.alive(run) || typeof init?.body !== 'string') return;
     try {
@@ -158,8 +161,9 @@ export class StreamInput {
       if (url.origin !== new URL(base).origin || url.pathname !== MAIN_PATH || String(init.method || 'GET').toUpperCase() !== 'POST') return;
       const body = JSON.parse(init.body);
       if (!TYPES.has(body.type) || body.type !== run.owner.type || body.request_images || Number(body.n || 1) > 1) return;
-      if (run.claimed) { this.fallback(run, 'multiple-main-responses'); return; }
-      return run;
+      const updated = run.owner.remind?.(body, init.body) ? JSON.stringify(body) : undefined;
+      if (run.claimed) { this.fallback(run, 'multiple-main-responses'); return { body: updated }; }
+      return { run, body: updated };
     } catch { return; }
   }
 

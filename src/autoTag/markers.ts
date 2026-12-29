@@ -9,7 +9,7 @@
  * 本文件刻意不引任何 DOM / SillyTavern / 设置依赖,可在 node 下直接单测。
  */
 import { MARKER_REGEX_SOURCE } from '@/autoTag/markerSyntax';
-import { maskStreamStorySource } from '@/autoTag/clean';
+import { maskPlanningMarkers, maskStreamStorySource } from '@/autoTag/clean';
 
 export interface StreamMarker {
   /** 标记在全文中的起始下标。 */
@@ -31,6 +31,7 @@ export function findMarkers(text: string, stripTags: string[] = []): StreamMarke
   return scanVisibleMarkers(source,maskStreamStorySource(source,stripTags));
 }
 function scanVisibleMarkers(source: string, visible: string): StreamMarker[] {
+  visible=maskPlanningMarkers(visible);
   const markers: StreamMarker[] = [];
   MARKER_REGEX.lastIndex = 0;
   let m: RegExpExecArray | null;
@@ -40,7 +41,8 @@ function scanVisibleMarkers(source: string, visible: string): StreamMarker[] {
       continue;
     }
     if(source.slice(m.index,m.index+m[0].length)!==m[0])continue;
-    const intent=(m[1]??'').trim();
+    // Numbering helps the writer count. Offsets and task IDs still follow the raw marker.
+    const intent = (m[1] ?? '').trim().replace(/^\d{1,3}(?:\s+|[、.．:：]\s*(?!\d)|$)/u, '').trim();
     // Documentation examples are not scenes, even outside an explicitly marked footer.
     if(!intent.replace(/[\s.。…⋯·,，:：;；!?！？_\-—～~]/g,'') || /^(?:中文)?画面意图(?:短句)?$/.test(intent))continue;
     markers.push({

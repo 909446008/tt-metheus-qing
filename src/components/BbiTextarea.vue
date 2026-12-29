@@ -87,6 +87,7 @@ function setup() {
 }
 
 defineExpose({
+  element:el,
   /** 聚焦 */
   focus() {
     el.value?.focus();

@@ -361,23 +361,26 @@ onBeforeUnmount(() => {
             type="text"
             placeholder="角色名"
           />
-          <input
+          <textarea
             v-model="character.tag"
-            class="bbi-input bbi-char-tag"
-            type="text"
-            placeholder="tag(如 girl, black hair)"
+            class="bbi-input bbi-char-tag bbi-prompt-area"
+            rows="5"
+            placeholder="详细提示词"
+            :aria-label="`角色 ${index + 1} 的详细提示词`"
           />
           <input
             v-model="character.nl"
             class="bbi-input bbi-char-nl"
             type="text"
             placeholder="自然语言(可空)"
+            :aria-label="`角色 ${index + 1} 的自然语言提示词`"
           />
           <input v-model="character.negative" class="bbi-input bbi-char-negative" type="text" placeholder="该人物排除词(可空)" aria-label="该人物专属负面提示词" />
           <button
             class="bbi-icon-mini"
             type="button"
             title="删除这个角色"
+            :aria-label="`删除角色 ${index + 1}`"
             @click="removeCharacter(index)"
           >
             <Icon name="trash" />
@@ -456,22 +459,37 @@ onBeforeUnmount(() => {
   tab-size: 2;
 }
 
-/* —— 角色行:名字窄、tag 与自然语言各占一半,删除钮跟在末尾 —— */
 .bbi-char-row {
-  display: flex;
-  gap: 6px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 6px 8px;
   align-items: center;
-  margin-top: 6px;
+  margin-top: 12px;
 }
 .bbi-char-name {
-  flex: 0 0 96px;
+  grid-area: 1 / 1 / 2 / 3;
+  width: min(100%, 240px);
   min-width: 0;
 }
-.bbi-char-tag,
+.bbi-char-tag {
+  grid-column: 1 / -1;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 7.5rem;
+  resize: vertical;
+}
 .bbi-char-nl,
 .bbi-char-negative {
-  flex: 1 1 0;
+  width: 100%;
+  box-sizing: border-box;
   min-width: 0;
+}
+.bbi-char-negative {
+  grid-column: 2 / -1;
+}
+.bbi-char-row > .bbi-icon-mini {
+  grid-area: 1 / 3;
+  justify-self: end;
 }
 .bbi-char-add {
   align-self: flex-start;
@@ -526,18 +544,10 @@ onBeforeUnmount(() => {
   color: var(--bbi-danger);
 }
 
-/* 窄屏:角色行改竖排,否则三个输入框挤成条 */
 @media (max-width: 560px) {
-  .bbi-char-row {
-    flex-wrap: wrap;
-  }
-  .bbi-char-name {
-    flex: 1 1 100%;
-  }
-  .bbi-char-tag,
   .bbi-char-nl,
   .bbi-char-negative {
-    flex: 1 1 100%;
+    grid-column: 1 / -1;
   }
 }
 </style>

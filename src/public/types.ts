@@ -1,6 +1,6 @@
 import type { Orientation } from '@/backends/size';
 import type { BackendId } from '@/state/settings';
-import type { CharTagField } from '@/state/charTags';
+import type { CharTagField, DetailCharTagField } from '@/state/charTags';
 
 /**
  * 柏宝绘公开接口的数据结构(DTO)。**第三方插件的契约面。**
@@ -31,7 +31,8 @@ export interface PublicCapabilities {
 }
 
 /** 一个角色的外貌字段。键与柏宝绘设置页的「角色库」逐项对应。 */
-export type PublicCharacterFields = Record<CharTagField, string>;
+export type PublicCharacterFields = Record<Exclude<CharTagField, DetailCharTagField>, string> &
+  Partial<Record<DetailCharTagField,string>>;
 
 export interface PublicCharacter {
   /** 角色名。**逐字原样**,不音译不规范化(生图 tag 与正文靠它对齐)。 */

@@ -6,9 +6,8 @@ export function planChangeOps(plan: ImagePlan): PositionedCharOp[] {
   for (const change of plan.changes) {
     let op: CharTagAutoOp | null = null;
     if (change.field === 'new') {
-      // value 可能是结构化字段的 JSON 串(protocol.ts 拼),也可能是整串 tag 文本
+      // 新档案使用协议提取出的结构化字段。
       let fields: Partial<Record<CharTagField, string>> | null = null;
-      let value = '';
       if (change.value.startsWith('{')) {
         try {
           const parsed = JSON.parse(change.value) as Record<string, unknown>;
@@ -19,15 +18,15 @@ export function planChangeOps(plan: ImagePlan): PositionedCharOp[] {
           }
           if (Object.keys(picked).length) fields = picked;
         } catch {
-          /* 非 JSON → 当整串处理 */
+          continue;
         }
       }
-      if (!fields && change.value) value = change.value;
+      if (!fields) continue;
       op = createCharTagNewOp(
         {
           name: change.name,
-          fields: { ...emptyCharFields(), ...(fields ?? {}) },
-          raw: value,
+          fields: { ...emptyCharFields(), ...fields },
+          raw: '',
           nl: change.nl ?? '',
           source: 'ai',
           desc: '',

@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { requestCardSlotTag } from '@/autoTag/runner';
+import { requestCardSlotTag, waitingForSlot } from '@/autoTag/runner';
 import type { RenderProfile } from '@/autoTag/renderProfile';
 import { streamSlotState, retryStreamSlot, cancelStreamSlot } from '@/autoTag/streamState';
 import { computed, ref, watch } from 'vue';
-import { generateSlot } from '@/floor/generateSlot';
+import { repairFloorImages, generateSlot } from '@/floor/generateSlot';
 
 import type { ImageCharacterPrompt } from '@/autoTag/protocol';
 import { cancelFloorTags } from '@/autoTag/runner';
@@ -121,6 +121,7 @@ const collapsed = computed<boolean>({
 
 /** 触屏收纳菜单(⋯ 钮)的展开态;桌面 hover 一排直达,不用它。 */
 const menuOpen = ref(false);
+const imageControlsRevealed = ref(false);
 
 /** 运行态记录(可能为 undefined = 无在途任务)。 */
 const record = computed(() => getGenRecord(key.value));
@@ -296,6 +297,10 @@ function cancel(): void {
 }
 
 function openImage(): void {
+  if (settings.ui.immersiveImages && !imageControlsRevealed.value) {
+    imageControlsRevealed.value = true;
+    return;
+  }
   const entry = shownEntry.value;
   if (!entry) { if (imageSrc.value) openLightbox({ src: imageSrc.value, prompt: promptText.value }); return; }
   // 就地取值:灯箱挂在插件 shadow root,**活得比本卡片长**——任一兄弟槽位出图都会
@@ -346,7 +351,7 @@ function openEditor(): void {
  * 的每楼请求锁。
  */
 function cancelReplan(): void {
-  cancelFloorTags(props.messageId);
+  cancelFloorTags(props.messageId, props.seq);
 }
 
 /** 删除当前展示的这一条结果(DESIGN-FLOOR-UI.md §8.2)。 */function removeCurrent(): void {
@@ -465,7 +470,7 @@ watch(hash, current => reconcileGen(key.value, current), { immediate: true });
            与出图遮罩互斥(replan/generate 的守卫保证两者不同时在途) -->
       <div v-else-if="planning" class="bbi-figure__busy">
         <span class="bbi-figure__spin" />
-        <span class="bbi-figure__busy-text">正在生成提示词…</span>
+        <span class="bbi-figure__busy-text">{{ waitingForSlot(props.chatId,props.messageId,props.seq) ? '等待本楼上一张分析完成…' : '正在生成提示词…' }}</span>
         <button class="bbi-figure__cancel" type="button" @click="cancelReplan">取消</button>
       </div>
 
@@ -477,6 +482,7 @@ watch(hash, current => reconcileGen(key.value, current), { immediate: true });
             {{ needsPrompt ? '重新生成提示词并出图' : phase === 'error' ? '重新出图' : '生成图片' }}
           </button>
           <button v-if="!needsPrompt" class="bbi-figure__retry" type="button" @click="replanAndGenerate">重新生成提示词并出图</button>
+          <button type="button" class="bbi-figure__retry" @click="repairFloorImages(props.chatId, props.messageId, props.swipeId, requestCardSlotTag)">修复本楼图片</button>
         </template>
         <p v-else class="bbi-figure__hint">{{ pendingHint }}</p>
       </div>
@@ -486,7 +492,7 @@ watch(hash, current => reconcileGen(key.value, current), { immediate: true });
 
       <!-- 悬浮操作组:⋯ 收纳钮钉在右上角常驻淡显;桌面 hover、触屏点开,菜单都在其左侧横向排开
            (窄图放不下就折行),点任意操作后自动收起(图片平时只有一颗小点) -->
-      <span v-if="!busy && !planning" class="bbi-figure__actions" :data-open="menuOpen ? '1' : ''">
+      <span v-if="!busy && !planning && (!imageSrc || !settings.ui.immersiveImages || imageControlsRevealed || menuOpen)" class="bbi-figure__actions" :data-open="menuOpen ? '1' : ''">
         <button
           class="bbi-fab bbi-figure__more"
           type="button"
@@ -556,7 +562,7 @@ watch(hash, current => reconcileGen(key.value, current), { immediate: true });
       </span>
 
       <!-- 翻页器:叠在图片右下角的胶囊 -->
-      <span v-if="pageable" class="bbi-figure__pager">
+      <span v-if="pageable && (!imageSrc || !settings.ui.immersiveImages || imageControlsRevealed)" class="bbi-figure__pager">
         <button class="bbi-figure__pager-btn" type="button" :disabled="index <= 0" @click="index--">◀</button>
         <span class="bbi-figure__pager-count">{{ index + 1 }}/{{ liveHistory.length }}</span>
         <button
@@ -576,6 +582,7 @@ watch(hash, current => reconcileGen(key.value, current), { immediate: true });
       <template v-if="configured && !planning && imageSrc">
         <button v-if="!needsPrompt" class="bbi-figure__retry" type="button" @click="generate">重新出图</button>
         <button class="bbi-figure__retry" type="button" @click="replanAndGenerate">重新生成提示词并出图</button>
+          <button type="button" class="bbi-figure__retry" @click="repairFloorImages(props.chatId, props.messageId, props.swipeId, requestCardSlotTag)">修复本楼图片</button>
       </template>
     </p>
     <p v-else-if="isStale && !busy && !planning" class="bbi-figure__status bbi-figure__status--warn">

@@ -16,10 +16,14 @@ export interface StreamJob<P, R> {
   saved: boolean;
   revision: number;
 }
+/** Failure before a response could be validated. Splitting cannot fix a channel outage. */
+export class BatchRequestError extends Error {}
+
 export interface StreamDependencies<P, R> {
   analyze: (job: StreamJob<P, R>) => Promise<P>;
   /** Each configured group is analyzed together, with one independent result per marker. */
-  analyzeBatch?: (jobs: StreamJob<P, R>[], ready: (index: number, payload: P) => void) => Promise<P[]>;
+  analyzeBatch?: (jobs: StreamJob<P, R>[], ready: (index: number, payload: P) => void, attempt: number) => Promise<P[]>;
+  batchRetries?: number;
   batchFailed?: (jobs: StreamJob<P, R>[], error: unknown) => void;
   generate: (payload: P, job: StreamJob<P, R>) => Promise<R>;
   commit: (job: StreamJob<P, R>) => Promise<boolean>;
@@ -45,6 +49,7 @@ export class StreamRun<P, R> {
   private commits = new Set<string>();
   private committed = new Map<string, number>();
   private generating = new Set<string>();
+  private retryGroups = new Map<string,number>();
   private singles = new Set<string>();
   private inputFinished = false;
   private analysisWaiters = new Set<() => void>();
@@ -54,6 +59,9 @@ export class StreamRun<P, R> {
     readonly autoGenerate: boolean, readonly dependencies: StreamDependencies<P, R>, batchSize = 3) {
     this.batchSize = normalizeStreamBatchSize(batchSize);
   }
+
+  // Late markers after network EOF arrive synchronously in one host snapshot.
+  collectInput():void { this.inputFinished=false; }
 
   add(input: StreamJob<P, R>['input'], payload?: P): StreamJob<P, R> | null {
     if (this.stopped || this.jobs.filter(job => job.phase !== 'cancelled').length >= this.max) return null;
@@ -135,16 +143,34 @@ export class StreamRun<P, R> {
     this.notifyOrdered();
     if (job.attached && job.payload && !job.controller.signal.aborted) this.commit(job);
   }
+  private async analyzeGroup(jobs: StreamJob<P,R>[], accept: (index:number,payload:P)=>void) {
+    let pending = jobs;
+    for (let attempt = 0; ; attempt++) {
+      const group = pending;
+      const deliver = (i:number, payload:P) => accept(jobs.indexOf(group[i]),payload);
+      try {
+        const results = await this.dependencies.analyzeBatch!(group, deliver, attempt + 1);
+        if (results.length !== group.length) throw new Error('批量分析未覆盖所有标记');
+        results.forEach((payload,i)=>deliver(i,payload));
+        return;
+      } catch (error) {
+        if (!(error instanceof BatchRequestError) || attempt >= (this.dependencies.batchRetries || 0)) throw error;
+        pending = group.filter(job=>!job.controller.signal.aborted && !job.payload);
+        if (this.stopped || !pending.length) return;
+      }
+    }
+  }
   private pump(): void {
     while (!this.stopped && this.analyzing < this.concurrency && this.queue.length) {
       this.queue = this.queue.filter(job => !job.controller.signal.aborted);
       if (!this.queue.length) break;
       const single = !this.dependencies.analyzeBatch || this.singles.has(this.queue[0].id);
-      const target = single ? 1 : this.batchSize;
+      const retryGroup=this.retryGroups.get(this.queue[0].id);
+      const target = single ? 1 : retryGroup ?? this.batchSize;
       // A failed part retries through single requests; do not consume the next part's quota.
-      const retryAt = this.queue.findIndex(item => this.singles.has(item.id));
+      const retryAt = this.queue.findIndex((item,index) => this.singles.has(item.id) || index>0 && this.retryGroups.has(item.id));
       const available = retryAt > 0 ? retryAt : this.queue.length;
-      if (!single && available < target && !this.inputFinished && retryAt < 0) break;
+      if (!single && !retryGroup && available < target && !this.inputFinished && retryAt < 0) break;
       const jobs = this.queue.splice(0, Math.min(target, available));
       this.analyzing++;
       this.track((async () => {
@@ -156,15 +182,16 @@ export class StreamRun<P, R> {
             item.phase = this.autoGenerate ? 'generating' : 'pending'; this.touch(item);
             if (this.autoGenerate) this.startGeneration(item);
           };
-          const payloads = jobs.length === 1 ? [await this.dependencies.analyze(jobs[0])] : await this.dependencies.analyzeBatch!(jobs, accept);
-          if (payloads.length !== jobs.length) throw new Error('批量分析未覆盖所有标记');
-          for (let i = 0; i < jobs.length; i++) {
-            accept(i, payloads[i]);
-          }
+          if (jobs.length === 1) accept(0, await this.dependencies.analyze(jobs[0]));
+          else await this.analyzeGroup(jobs, accept);
         } catch (error) {
-          if (jobs.length > 1 && !this.stopped) {
+          if (jobs.length > 1 && !this.stopped && !(error instanceof BatchRequestError)) {
             const remaining = jobs.filter(item => !item.controller.signal.aborted && !item.payload);
-            for (const item of remaining) this.singles.add(item.id);
+            // A long response can be truncated. Retry only unfinished pages in smaller groups once.
+            if(jobs.length>=4 && !retryGroup && remaining.length>=2 && /JSON|images|图片数|少于/.test(String(error))){
+              const size=Math.ceil(jobs.length/2);
+              for(let i=0;i<remaining.length;i+=size)this.retryGroups.set(remaining[i].id,Math.min(size,remaining.length-i));
+            }else for (const item of remaining) this.singles.add(item.id);
             this.queue.unshift(...remaining);
             if (remaining.length) this.dependencies.batchFailed?.(remaining, error);
           } else for (const item of jobs) if (!item.payload) this.failed(item, error);

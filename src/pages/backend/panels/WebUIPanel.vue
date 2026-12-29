@@ -286,12 +286,16 @@ function onApiFlavorChange() {
             <option value="direct">{{ isMetheus ? '页面直连 /generate SSE' : '页面直连 /sdapi/v1' }}</option>
           </select>
           <p v-if="isMetheus" class="bbi-field-hint">
-            TT Android 正式版可能拦截页面直连的明文 HTTP，手机同机优先用服务端转发；不会自动切换传输方式或重复提交出图。
-            两条接口在 Metheus v0.12.1 共用生成与内容策略；其他版本需确认接口支持。
+            TT Android 正式版可能拦截页面直连的明文 HTTP，手机同机优先用服务端转发；远程/FRP 经同源 HTTPS 反代时使用页面直连。
+            不会自动切换传输方式或重复提交出图。
           </p>
           <p v-else class="bbi-field-hint">
             选「直连」需要服务端允许浏览器页面访问(跨域),且宿主放行明文 http;连不上时会自动再试另一种方式。
           </p>
+          <label v-if="isMetheus" class="bbi-checkbox-row">
+            <input type="checkbox" v-model="settings.a1111.metheusPreferJpeg" />
+            <span>直连优先 JPEG 传输（Metheus-Qing hex.18+ 体积缩至约 1/10，跨网/FRP 提速；不支持时自动回落裸 RGB）</span>
+          </label>
         </div>
 
         <div class="conn-actions">

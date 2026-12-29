@@ -127,8 +127,7 @@ export function toPublicError(error: unknown): PublicError {
 function toPublicCharacter(entry: CharTagEntry, locked: ReadonlySet<string>): PublicCharacter {
   return {
     name: entry.name,
-    // tag 用 buildEntryTag 现算,不自己拼:它是「字段 → tag 串」的唯一口径
-    // (含「老条目只有整串 raw」那条回落),抄第二份必然与卡片实际出图的串漂移
+    // 与固定外貌表单共用分栏拼接顺序。
     tag: buildEntryTag(entry),
     fields: { ...entry.fields },
     nl: entry.nl,

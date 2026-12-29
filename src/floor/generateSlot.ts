@@ -1,5 +1,6 @@
+import { isImageMissing } from './missingImages';
 import { inferRenderProfile } from '@/autoTag/renderProfile';
-import { streamSlotState } from '@/autoTag/streamState';
+import { cancelStreamSlot, retryStreamSlot, streamSlotState } from '@/autoTag/streamState';
 import { effectiveOrientation } from '@/backends/size';
 import { captureGenerationSnapshot, decideSeed, generateImage, type GenerateInput, type GenerateOutput } from '@/generate';
 import { consumeAutoGenerate, shouldAutoGenerate } from '@/floor/autoGenerate';
@@ -36,6 +37,7 @@ export async function generateSlot(job: SlotJob, afterSavedRewrite = false): Pro
   try{
     historyId=safeHistory(()=>beginImage({backend:snapshot.backend==='nai'?'nai':'comfyui',model:snapshot.status.model,prompt:input.prompt,nl:input.nl??'',negative:input.negative??'',characters:input.characters??[],seed:input.seed,size:input.size??'portrait',floor:job.messageId,seq:job.seq}));
     output=await generateImage(input,signal,{
+      trace:[ctx.name2,job.chatId,job.messageId],
       onStart:()=>{setGenPhase(key,token,'generating');diagnostic('image:request-start',{queueMs:Math.round(performance.now()-started)});},
       onQueue:ahead=>setQueueAhead(key,token,ahead),onRetry:retry=>setGenRetry(key,token,retry),
     },snapshot);
@@ -68,4 +70,31 @@ export function startMarkedFloorGeneration(chatId:string,floor:number,swipeId:nu
     void generateSlot({chatId,messageId:floor,swipeId,seq,tag,slotId:content.slotId,prompt:content.tag,nl:content.nl,negative:content.negative,characters:content.characters,
       size:effectiveOrientation(snapshot.orientation,content.size),renderProfile:content.renderProfile},mode==='force');
   }
+}
+
+/** Read the saved floor, including offscreen cards. Never replan successful images. */
+export async function repairFloorImages(chatId:string, floor:number, swipeId:number,
+  plan:(floor:number,seq:number,owner:{chatId:string;swipeId:number;rawTag:string})=>Promise<void>) {
+  const ctx=getContext(), message=ctx?.chat[floor];
+  if(!ctx || ctx.getCurrentChatId()!==chatId || !message || (message.swipe_id??0)!==swipeId)return;
+  const store=readStore(message), snapshot=captureGenerationSnapshot();
+  if(!snapshot.status.configured)return;
+  const tasks:Promise<void>[]=[];
+  for(const [seq,tag] of parseImageTags(message.mes).entries()){
+    const c=parseImageTagContent(tag), key=slotKey(chatId,floor,swipeId,seq,c.slotId);
+    const hash=promptHash(tag), stream=streamSlotState(c.slotId);
+    if(historyEntries(store,swipeId,hash,seq,c.slotId).some(entry=>!isImageMissing(entry.path)))continue;
+    if(stream && !['error','cancelled','pending'].includes(stream.phase))continue;
+    if(isTagPlanning(key)||['queued','generating'].includes(getGenRecord(key)?.phase??''))continue;
+    // An upload error may still have the rendered image in memory.
+    if(stream?.url && retryStreamSlot(c.slotId))continue;
+    if(c.pending!==undefined||!c.tag.trim()){
+      tasks.push(plan(floor,seq,{chatId,swipeId,rawTag:tag}));
+    }else{
+      if(stream)cancelStreamSlot(c.slotId);
+      tasks.push(generateSlot({chatId,messageId:floor,swipeId,seq,tag,slotId:c.slotId,prompt:c.tag,nl:c.nl,
+        negative:c.negative,characters:c.characters,size:effectiveOrientation(snapshot.orientation,c.size),renderProfile:c.renderProfile}));
+    }
+  }
+  await Promise.allSettled(tasks);
 }

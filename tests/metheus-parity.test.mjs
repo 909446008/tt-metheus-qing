@@ -45,9 +45,18 @@ function png(width = 8, height = 8) {
 
 const image = png();
 const rgb = Buffer.alloc(8 * 8 * 3, 180).toString('base64');
+// Minimal valid JPEG SOI + SOF0 (8x8, 3 components) + EOI for transport integrity verification
+const jpeg = Buffer.from([
+  0xff, 0xd8,
+  0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03,
+  0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00,
+  0xff, 0xd9,
+]).toString('base64');
 const requests = [];
 const probes = [];
 let nativeFormat = 'rgb';
+let nativeImg;
+let nativeImagePayload = rgb;
 let nativeError = '';
 let healthStatus = 200;
 const server = createServer((req, res) => {
@@ -84,9 +93,10 @@ const server = createServer((req, res) => {
         const completeEvent = {
           type: 'complete',
           ...(nativeFormat !== undefined ? { format: nativeFormat } : {}),
+          ...(nativeImg !== undefined ? { img: nativeImg } : {}),
           width: 8,
           height: 8,
-          image: rgb,
+          image: nativeImagePayload,
           seed: 24680,
         };
         res.end(`data: ${JSON.stringify({ type: 'progress', step: 1, total_steps: 1, percent: 100 })}\n\ndata: ${JSON.stringify(completeEvent)}\n`);
@@ -117,6 +127,7 @@ function configureMetheus(overrides = {}) {
     ...api.a1111Defaults(),
     apiFlavor: 'metheus',
     mode: 'direct',
+    metheusPreferJpeg: false,
     url: origin,
     ...overrides,
   };
@@ -284,6 +295,45 @@ test('Metheus-Qing native raw RGB events without format field are converted to v
     assert.equal(requests[0].route, '/generate');
     assert.match(output.result.url, /^data:image\/png;base64,/);
     assert.deepEqual([output.meta.width, output.meta.height], [8, 8]);
+    assertRgbPixels(output.result.url);
+  } finally {
+    nativeFormat = 'rgb';
+  }
+});
+
+test('Metheus-Qing JPEG mode requests format:jpeg and accepts img:jpeg complete events', async () => {
+  requests.length = 0;
+  nativeFormat = undefined;
+  nativeImg = 'jpeg';
+  nativeImagePayload = jpeg;
+  configureMetheus({ mode: 'direct', metheusPreferJpeg: true, qualityTags: '', negativePrompt: '', metheusLoraSpec: '', steps: 1 });
+  const snapshot = generation.captureGenerationSnapshot();
+  try {
+    const output = await generation.generateImage({ prompt: 'a red bicycle', seed: 8, size: 'portrait' }, undefined, {}, snapshot);
+    assert.equal(requests[0].route, '/generate');
+    assert.equal(requests[0].payload.format, 'jpeg');
+    assert.equal(output.result.format, 'jpg');
+    assert.match(output.result.url, /^data:image\/jpeg;base64,/);
+    assert.deepEqual([output.meta.width, output.meta.height], [8, 8]);
+  } finally {
+    nativeFormat = 'rgb';
+    nativeImg = undefined;
+    nativeImagePayload = rgb;
+  }
+});
+
+test('Metheus-Qing JPEG mode falls back gracefully when server still returns raw RGB', async () => {
+  requests.length = 0;
+  nativeFormat = 'raw';
+  nativeImg = undefined;
+  nativeImagePayload = rgb;
+  configureMetheus({ mode: 'direct', metheusPreferJpeg: true, qualityTags: '', negativePrompt: '', metheusLoraSpec: '', steps: 1 });
+  const snapshot = generation.captureGenerationSnapshot();
+  try {
+    const output = await generation.generateImage({ prompt: 'a red bicycle', seed: 8, size: 'portrait' }, undefined, {}, snapshot);
+    assert.equal(requests[0].payload.format, 'jpeg');
+    assert.equal(output.result.format, 'png');
+    assert.match(output.result.url, /^data:image\/png;base64,/);
     assertRgbPixels(output.result.url);
   } finally {
     nativeFormat = 'rgb';

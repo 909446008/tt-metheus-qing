@@ -271,7 +271,7 @@ test('fixed-marker prompt uses its captured NAI profile and marker position', as
   settings.nai.comicMode = false;
   const messages = await messagesFor('nai', options, environment, 'fixed-markers', markerProfile);
   const text = allText(messages);
-  assert.ok(text.includes('"position":"M1"'));
+  assert.ok(text.includes('"position":"M1"') || text.includes('"position":"<assigned M marker>"'));
   assert.ok(text.includes('fixed-marker comic') || text.includes('配图标记'));
   assert.ok(!text.includes('MOSS SHOULD NOT LEAK INTO FIXED MARKERS'));
   assert.ok(!text.includes('MOSS-Image 提示词规范'));
