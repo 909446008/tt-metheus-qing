@@ -2,6 +2,12 @@
 
 为 SillyTavern 酒馆正文 `<bbi_image>...</bbi_image>` 提供自动配图卡片，兼容 A1111-compatible、ComfyUI、NovelAI 与 Metheus Local API。基于上游 [ST-BaiBai-Image](https://github.com/stilljy-commits/ST-BaiBai-Image) 0.4.62 魔改，当前版本 `0.4.62+a1111.19`。
 
+![柏宝绘 · 渠道 · A1111](docs/screenshots/channel-a1111.png)
+*渠道 · A1111 配置*
+
+![柏宝绘 · 设置](docs/screenshots/settings.png)
+*设置*
+
 ## 快速安装
 
 在酒馆扩展安装入口填入仓库地址，刷新页面后从魔杖菜单 **柏宝绘** 进入。不要与原版柏宝绘同时启用，两者共享设置与图库。
